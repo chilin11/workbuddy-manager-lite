@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import socket
 import sys
 
@@ -49,6 +50,9 @@ def main() -> int:
     parser.add_argument('--port', type=int, default=7864)
     parser.add_argument('--env-file', default='.env')
     args = parser.parse_args()
+
+    os.environ['WB_MANAGER_HOST'] = args.host
+    os.environ['WB_MANAGER_PORT'] = str(args.port)
 
     if is_ipv6_wildcard(args.host):
         # 自己建 socket 再交给 uvicorn：uvicorn 的 --host 路径无法表达双栈

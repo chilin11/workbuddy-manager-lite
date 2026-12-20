@@ -1,6 +1,10 @@
---- a/internal/upstream/client.go	1969-12-31 16:00:00
-+++ b/internal/upstream/client.go	2026-12-20 14:49:11
-@@ -17,6 +17,7 @@
+--- a/internal/upstream/client.go	2026-12-20 15:55:04
++++ b/internal/upstream/client.go	2026-12-20 15:51:21
+@@ -14,9 +14,11 @@
+ 	"log"
+ 	"net/http"
+ 	"os"
++	"path/filepath"
  	"regexp"
  	"strings"
  	"sync"
@@ -8,33 +12,46 @@
  	"time"
  
  	"workbuddy2api/internal/auth"
-@@ -1195,6 +1196,16 @@
- //   - 写回前重新校验快照一致性：若锁外期间另一 goroutine 已完成刷新（refreshToken
- //     已变），本次结果直接采用（新 token 已生效），不再重复写回。
+@@ -1201,9 +1203,11 @@
  func (c *Client) RefreshToken(a *auth.Auth) error {
-+	// refreshToken is single-use across processes. Hold the sidecar lock over
-+	// disk re-read, refresh, and SaveAtomic so FastAPI and wb2api share one gate.
-+	unlock, err := lockRefreshFile(a)
-+	if err != nil {
-+		return err
-+	}
-+	defer unlock()
-+	if adoptNewerTokensFromDisk(a) {
-+		return nil
-+	}
  	key := a.UID
  	if key == "" {
- 		// 无 UID 的临时 auth：退化为按对象指针去重，仍保证同一对象串行。
-@@ -1213,7 +1224,7 @@
+-		// 无 UID 的临时 auth：退化为按对象指针去重，仍保证同一对象串行。
+ 		key = fmt.Sprintf("%p", a)
+ 	}
++	// Single-flight must be acquired before the filesystem lock. Otherwise a
++	// second goroutine can read the old disk snapshot while the first has only
++	// updated memory, then roll the in-memory token back.
+ 	c.refreshMu.Lock()
+ 	if c.refreshInFlight == nil {
+ 		c.refreshInFlight = make(map[string]*refreshFlight)
+@@ -1217,7 +1221,24 @@
  	c.refreshInFlight[key] = f
  	c.refreshMu.Unlock()
  
 -	err := c.refreshTokenOnce(a)
-+	err = c.refreshTokenOnce(a)
++	var err error
++	unlock, lockErr := lockRefreshFile(a)
++	if lockErr != nil {
++		err = lockErr
++	} else {
++		if adoptNewerTokensFromDisk(a) {
++			err = nil
++		} else {
++			err = c.refreshTokenOnce(a)
++		}
++		// SaveAtomic is inside the same cross-process critical section. The
++		// caller must never be able to release .lock before the rotated RT is
++		// durable on disk.
++		if err == nil && a.FilePath != "" {
++			err = a.SaveAtomic()
++		}
++		unlock()
++	}
  
  	c.refreshMu.Lock()
  	delete(c.refreshInFlight, key)
-@@ -1221,6 +1232,21 @@
+@@ -1225,6 +1246,26 @@
  	f.err = err
  	close(f.done)
  	return err
@@ -44,7 +61,12 @@
 +	if a == nil || a.FilePath == "" {
 +		return func() {}, nil
 +	}
-+	f, err := os.OpenFile(a.FilePath+".lock", os.O_CREATE|os.O_RDWR, 0600)
++	dir := filepath.Dir(a.FilePath)
++	if realDir, evalErr := filepath.EvalSymlinks(dir); evalErr == nil {
++		dir = realDir
++	}
++	lockPath := filepath.Join(dir, filepath.Base(a.FilePath)+".lock")
++	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
 +	if err != nil {
 +		return nil, fmt.Errorf("refresh lock: %w", err)
 +	}
@@ -56,3 +78,46 @@
  }
  
  // refreshTokenOnce 单飞收敛后的实际刷新体（原 RefreshToken 两段式实现）。
+--- /dev/null	2026-12-20 15:55:04
++++ b/internal/upstream/refresh_lock_test.go	2026-12-20 15:53:55
+@@ -0,0 +1,40 @@
++package upstream
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestRefreshLockCoversSaveAtomic(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "workbuddy-test.json")
++	a := &auth.Auth{UID: "u1", AccessToken: "old-at", RefreshToken: "old-rt", FilePath: path}
++	if err := a.SaveAtomic(); err != nil {
++		t.Fatal(err)
++	}
++	unlock, err := lockRefreshFile(a)
++	if err != nil {
++		t.Fatal(err)
++	}
++	a.AccessToken = "new-at"
++	a.RefreshToken = "new-rt"
++	if err := a.SaveAtomic(); err != nil {
++		unlock()
++		t.Fatal(err)
++	}
++	unlock()
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	disk, err := auth.Parse(raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if disk.RefreshToken != "new-rt" || disk.AccessToken != "new-at" {
++		t.Fatalf("disk tokens rolled back: access=%q refresh=%q", disk.AccessToken, disk.RefreshToken)
++	}
++}

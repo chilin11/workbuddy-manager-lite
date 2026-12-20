@@ -540,8 +540,12 @@ async def _try_refresh_account_token(acct: dict) -> bool:
     rt_val = str(acct.get('refresh_token') or '').strip()
     if not rt_val:
         return False
+    path = acct.get('path')
+    if not isinstance(path, Path) or not path.is_file() or path.is_symlink():
+        return False
     try:
-        ok, _msg, refreshed = await tencent.refresh_token(acct)
+        ok, _msg, refreshed = await tencent.safe_refresh_token(
+            path.name, path.parent, acct)
     except Exception as exc:  # noqa: BLE001
         logger.warning('分组账号令牌自动续期失败 uid=%s: %s', acct.get('uid', '')[:8], exc)
         return False
@@ -550,32 +554,12 @@ async def _try_refresh_account_token(acct: dict) -> bool:
     new_at = str(refreshed.get('access_token') or '').strip()
     if not new_at:
         return False
-    new_rt = str(refreshed.get('refresh_token') or rt_val).strip()
-    new_exp = int(refreshed.get('expires_at') or 0)
-    new_domain = str(refreshed.get('domain') or '').strip()
     acct['access_token'] = new_at
-    acct['refresh_token'] = new_rt
-    if new_exp > 0:
-        acct['expires_at'] = new_exp
-    if new_domain:
-        acct['domain'] = new_domain
-    path = acct.get('path')
-    if isinstance(path, Path) and path.is_file() and not path.is_symlink():
-        try:
-            with file_lock(path):
-                raw = json.loads(path.read_text(encoding='utf-8'))
-                if isinstance(raw, dict):
-                    auth_obj = raw.get('auth') if isinstance(raw.get('auth'), dict) else {}
-                    auth_obj['accessToken'] = new_at
-                    auth_obj['refreshToken'] = new_rt
-                    if new_exp > 0:
-                        auth_obj['expiresAt'] = new_exp
-                    if new_domain:
-                        auth_obj['domain'] = new_domain
-                    raw['auth'] = auth_obj
-                    tencent._atomic_write_json(path, raw)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning('写回分组账号新令牌失败 file=%s: %s', path.name, exc)
+    acct['refresh_token'] = str(refreshed.get('refresh_token') or acct.get('refresh_token') or '').strip()
+    if refreshed.get('expires_at'):
+        acct['expires_at'] = int(refreshed['expires_at'])
+    if refreshed.get('domain'):
+        acct['domain'] = str(refreshed['domain'])
     return True
 
 

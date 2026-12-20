@@ -2596,31 +2596,19 @@ async def _refresh_one_token(filename: str, base_dir: Path) -> dict:
         return {'ok': False, 'message': '该账号没有 refreshToken —— 只能重新扫码或登录',
                 'nickname': nickname, 'uid': uid, 'expires_at': None}
 
-    ok, message, fields = await tencent.refresh_token({
-        '_risk_auth_dir': str(base_dir),
-        'access_token': auth.get('accessToken', ''),
-        'refresh_token': auth.get('refreshToken', ''),
-        'uid': uid,
-        'enterprise_id': acct.get('enterpriseId', ''),
-        'domain': auth.get('domain', ''),
-        'realm': auth.get('realm'),
-        'device_token': str(raw.get('device_token') or ''),
-        # v1.0.78 起：刷新要带上该账号的线路（proxy），否则走默认出口，
-        # 与账号绑定的线路不一致可能被风控当成异常来源。
-        'proxy': str(raw.get('proxy') or ''),
-    })
+    payload = {
+        'access_token': str(auth.get('accessToken') or ''),
+        'refresh_token': str(auth.get('refreshToken') or ''),
+        'expires_at': int(auth.get('expiresAt') or 0),
+        'domain': str(auth.get('domain') or raw.get('domain') or ''),
+        'realm': str(auth.get('realm') or raw.get('realm') or ''),
+        'uid': uid, 'enterprise_id': str(acct.get('enterpriseId') or ''),
+        '_risk_auth_dir': str(base_dir), '_risk_cached': True,
+    }
+    ok, message, fields = await tencent.safe_refresh_token(filename, base_dir, payload)
     if not ok:
         return {'ok': False, 'message': message, 'nickname': nickname,
                 'uid': uid, 'expires_at': None}
-
-    try:
-        tencent.update_auth_tokens(filename, fields, base_dir)
-    except (ValueError, FileNotFoundError, OSError) as exc:
-        # 刷新成功但写不进去：如实说清。**不能报成功**——用户以为续期了，
-        # 而磁盘上还是旧 token，重启后又变回过期状态，比直接失败更难查。
-        return {'ok': False,
-                'message': f'{message}，但写入账号文件失败：{exc}（有效期未保存）',
-                'nickname': nickname, 'uid': uid, 'expires_at': None}
     return {'ok': True, 'message': message, 'nickname': nickname,
             'uid': uid, 'expires_at': fields.get('expires_at')}
 

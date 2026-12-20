@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import calendar
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 import json
 import os
 import re
@@ -42,7 +42,7 @@ from .realm import (
 )
 
 from .errtext import err_text
-from .filelock import file_lock
+from .filelock import async_file_lock, file_lock
 
 class AccountExistsError(ValueError):
     """Raised when an import attempts to replace an existing account without consent."""
@@ -378,7 +378,7 @@ def _atomic_write_json(target: Path, payload: dict) -> None:
                 os.chown(tmp_name, -1, original.st_gid)
             except PermissionError:
                 pass
-        os.chmod(tmp_name, (original.st_mode & 0o777) if original is not None else 0o644)
+        os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, target)
     except Exception:
         # 失败时清掉临时文件，避免在 auths 目录里留垃圾（它不会被加载，但会让人困惑）
@@ -390,7 +390,8 @@ def _atomic_write_json(target: Path, payload: dict) -> None:
 
 
 def update_auth_tokens(filename: str, fields: dict,
-                       auth_dir: Path | None = None) -> None:
+                       auth_dir: Path | None = None,
+                       *, _lock_held: bool = False) -> None:
     """就地更新账号文件里的 token 字段，**其余原样保留**（issue #40）。
 
     与 `write_auth_file` 的分工：那个是「新建/重登」，按登录响应重建整份文件；
@@ -407,7 +408,7 @@ def update_auth_tokens(filename: str, fields: dict,
     """
     target = _safe_auth_path(filename, auth_dir)
     # 读—改—写必须串行（见 filelock.py）：否则续期与其它写者会互相覆盖。
-    with file_lock(target):
+    with (nullcontext() if _lock_held else file_lock(target)):
         try:
             raw = json.loads(target.read_text(encoding='utf-8'))
         except FileNotFoundError:
@@ -2068,3 +2069,56 @@ def aggregate_chat_sse(
         }],
         'usage': usage,
     }, None
+
+
+async def safe_refresh_token(filename: str, auth_dir: Path | None,
+                             auth: dict) -> tuple[bool, str, dict]:
+    """Refresh and persist one account while holding its cross-process lock.
+
+    The disk snapshot is authoritative after lock acquisition. This function is the
+    only path callers should use for a refresh that must be persisted.
+    """
+    target = _safe_auth_path(filename, auth_dir)
+    async with async_file_lock(target):
+        try:
+            raw = json.loads(target.read_text(encoding='utf-8'))
+        except Exception as exc:  # noqa: BLE001
+            return False, f'账号文件无法解析：{err_text(exc)}', {}
+        disk_auth = raw.get('auth') if isinstance(raw.get('auth'), dict) else {}
+        account = raw.get('account') if isinstance(raw.get('account'), dict) else {}
+        latest = {
+            'access_token': str(disk_auth.get('accessToken') or raw.get('access_token') or ''),
+            'refresh_token': str(disk_auth.get('refreshToken') or raw.get('refresh_token') or ''),
+            'expires_at': int(disk_auth.get('expiresAt') or raw.get('expires_at') or 0),
+            'domain': str(disk_auth.get('domain') or raw.get('domain') or ''),
+            'realm': str(disk_auth.get('realm') or raw.get('realm') or ''),
+            'uid': str(account.get('uid') or raw.get('uid') or auth.get('uid') or ''),
+            'enterprise_id': str(account.get('enterpriseId') or raw.get('enterprise_id') or ''),
+            '_risk_auth_dir': str(auth_dir or config.AUTH_DIR),
+            '_risk_cached': auth.get('_risk_cached', False),
+        }
+        if not latest['refresh_token']:
+            return False, '该账号没有 refreshToken（只能重新扫码或登录）', {}
+        if auth.get('refresh_token') and latest['refresh_token'] != auth['refresh_token']:
+            return True, '磁盘已有更新令牌，跳过重复刷新', {
+                'access_token': latest['access_token'],
+                'refresh_token': latest['refresh_token'],
+                'expires_at': latest['expires_at'],
+                'domain': latest['domain'],
+            }
+        ok, message, fields = await refresh_token(latest)
+        if not ok and '12153' in message:
+            reread = json.loads(target.read_text(encoding='utf-8'))
+            reread_auth = reread.get('auth') if isinstance(reread.get('auth'), dict) else {}
+            disk_rt = str(reread_auth.get('refreshToken') or '')
+            if disk_rt and disk_rt != latest['refresh_token']:
+                return True, '已采用磁盘中其他进程刷新的令牌', {
+                    'access_token': str(reread_auth.get('accessToken') or ''),
+                    'refresh_token': disk_rt,
+                    'expires_at': int(reread_auth.get('expiresAt') or 0),
+                    'domain': str(reread_auth.get('domain') or ''),
+                }
+        if not ok:
+            return ok, message, fields
+        update_auth_tokens(filename, fields, auth_dir, _lock_held=True)
+        return True, message, fields

@@ -1,6 +1,7 @@
 import ipaddress
 
 from server import config
+from server.routers.auth import healthz
 from server.routers.lite import network
 
 
@@ -25,3 +26,10 @@ def test_network_disabled_for_loopback(monkeypatch):
         'lan_enabled': False,
         'lan_urls': [],
     }
+
+
+def test_health_default_realm_only_in_lite(monkeypatch):
+    monkeypatch.setattr(config, 'WB_LITE_MODE', True)
+    assert healthz()['default_realm'] == 'global'
+    monkeypatch.setattr(config, 'WB_LITE_MODE', False)
+    assert 'default_realm' not in healthz()

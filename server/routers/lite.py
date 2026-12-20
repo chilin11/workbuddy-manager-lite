@@ -25,6 +25,23 @@ def _private_ipv4_addresses() -> list[str]:
             continue
         if ip.is_private and not ip.is_loopback and not ip.is_link_local:
             addresses.add(str(ip))
+    if not addresses:
+        # Hostname resolution is often loopback-only on macOS. A UDP connect
+        # discovers the route without sending packets or exposing credentials.
+        for target in (("192.0.2.1", 9), ("8.8.8.8", 53)):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.connect(target)
+                address = sock.getsockname()[0]
+                ip = ipaddress.IPv4Address(address)
+                if ip.is_private and not ip.is_loopback and not ip.is_link_local:
+                    addresses.add(str(ip))
+            except OSError:
+                pass
+            finally:
+                sock.close()
+            if addresses:
+                break
     return sorted(addresses, key=lambda value: tuple(int(part) for part in value.split(".")))
 
 

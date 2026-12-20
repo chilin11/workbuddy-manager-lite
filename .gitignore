@@ -143,3 +143,8 @@ start-all.cmd
 stop-all.cmd
 dev/.weight-task
 dev/.shots-weight-task
+
+# local native runtime artifacts
+/bin/wb2api
+/.env.lite
+/data/
