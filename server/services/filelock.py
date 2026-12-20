@@ -17,6 +17,8 @@ SaveAtomic，与面板的冲突窗口和以前一致（两边都是原子替换�
 from __future__ import annotations
 
 import threading
+import os
+import fcntl
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -27,9 +29,21 @@ _GUARD = threading.Lock()
 
 @contextmanager
 def file_lock(path: Path):
-    """进入某个路径的互斥区。同一路径可重入（RLock）。"""
-    key = str(Path(path).absolute())
+    """进入某个路径的线程与进程级互斥区；锁文件与账号文件同目录。"""
+    target = Path(path).absolute()
+    key = str(target)
     with _GUARD:
         lock = _LOCKS.setdefault(key, threading.RLock())
+    lock_path = Path(f"{target}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock:
-        yield
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)

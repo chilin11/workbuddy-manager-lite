@@ -16,7 +16,7 @@ router = APIRouter(prefix='/api', tags=['auth'])
 
 @router.get('/healthz')
 def healthz() -> dict:
-    return {'ok': True, 'service': 'workbuddy-manager'}
+    return {'ok': True, 'service': 'workbuddy-manager', 'lite_mode': config.WB_LITE_MODE, 'default_realm': 'global'}
 
 
 @router.post('/login')

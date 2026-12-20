@@ -165,13 +165,22 @@ async def refresh_all(force: bool = False, now: int | None = None) -> dict:
             _note_failure(label, '缺少 refreshToken，无法续期（需重新扫码或登录）', acct)
             stats['failed'] += 1
             continue
-        ok, message, fields = await tencent.refresh_token(payload)
-        if not ok:
-            _note_failure(label, message, acct)
-            stats['failed'] += 1
-            continue
+        auth_path = ((base_dir or config.AUTH_DIR) / name).resolve()
         try:
-            tencent.update_auth_tokens(name, fields, base_dir)
+            with file_lock(auth_path):
+                # Re-read while holding the OS lock: another process may have rotated
+                # this single-use refresh token since the account snapshot was built.
+                latest = json.loads(auth_path.read_text(encoding='utf-8'))
+                latest_auth = _account_payload(latest)
+                if latest_auth.get('refresh_token') != payload.get('refresh_token'):
+                    stats['skipped'] += 1
+                    continue
+                ok, message, fields = await tencent.refresh_token(latest_auth)
+                if not ok:
+                    _note_failure(label, message, acct)
+                    stats['failed'] += 1
+                    continue
+                tencent.update_auth_tokens(name, fields, base_dir)
         except Exception as exc:  # noqa: BLE001
             _note_failure(label, f'刷新成功但写入失败: {err_text(exc)}', acct)
             stats['failed'] += 1

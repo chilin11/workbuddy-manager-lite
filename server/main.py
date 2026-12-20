@@ -88,13 +88,16 @@ def _start_services() -> None:
     # 数据库周期维护（issue #492）：启动跑一次、之后每 6 小时跑一次。放在
     # accountrisk.initialize() 之后，确保 account_risk_events 已建表、首轮就能
     # 清理到它；清理与抓包开关无关，WAL 也会在清理后 TRUNCATE。
-    dbmaintenance.start_scheduler()
+    if not config.WB_LITE_MODE:
+        dbmaintenance.start_scheduler()
     # 定时领奖（成长任务里幂等的那一半）：只把已完成任务的奖励领回来，不伪造
     # 任何活跃上报，因此可以安全地到点自动跑。点亮那半只允许手动（见 taskrun）
-    taskrun.start_scheduler()
+    if not config.WB_LITE_MODE:
+        taskrun.start_scheduler()
     # token 自动续期（issue #40）：上游只在「保活时刻」与「有流量时」刷新，
     # 长期闲置的账号会一路走到过期。这里按剩余寿命巡检补齐那个空档。
-    renew.start_scheduler()
+    if not config.WB_LITE_MODE:
+        renew.start_scheduler()
     # 强制冷却到期清理：manual_disabled 不会随 until 自动消失，不清理会让
     # 定时冷却变成永久停用（见 services/cooling.py）。
     cooling.start_scheduler()
@@ -108,13 +111,16 @@ def _start_services() -> None:
     accountlog.start_collector()
     # PostgreSQL 定时备份（用户反馈：怕服务器暴雷丢数据）。默认关闭 ——
     # 只有配好连接、打开开关并设了间隔才会真的推数据出去。
-    pgsync.start_scheduler()
+    if not config.WB_LITE_MODE:
+        pgsync.start_scheduler()
     # 上游网页改版监控：抓结构指纹 → 变化时 LLM 判读 / 查活动补偿 → 邮件上报。
     # 默认关闭；邮件启用前会先探 SMTP 出口（出口不通就不给开）。
-    watchdog.start_scheduler()
+    if not config.WB_LITE_MODE:
+        watchdog.start_scheduler()
     # 自动更新：按「设置 → 更新」里的开关与时间窗定时检测并执行一键更新。
     # 默认关闭；真正的更新仍走 updater.start_update（与按钮同一条路）。
-    autoupdate.start_scheduler()
+    if not config.WB_LITE_MODE:
+        autoupdate.start_scheduler()
 
 
 async def _stop_services() -> None:

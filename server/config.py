@@ -34,7 +34,8 @@ def _env_bool(name: str, default: bool = False) -> bool:
 
 
 PORT = _env_int('WB_MANAGER_PORT', 7864)
-HOST = _env('WB_MANAGER_HOST', '0.0.0.0')
+HOST = _env('WB_MANAGER_HOST', '127.0.0.1')
+WB_LITE_MODE = _env_bool('WB_LITE_MODE', False)
 
 # 上游 workbuddy2api（Go）
 WB2API_BASE = _env('WB2API_BASE', 'http://127.0.0.1:7863').rstrip('/')

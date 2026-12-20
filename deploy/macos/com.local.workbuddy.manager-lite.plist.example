@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.local.workbuddy.manager-lite</string>
+<key>ProgramArguments</key><array><string>/ABSOLUTE/PATH/workbuddy-manager-lite/scripts/start_lite.sh</string></array>
+<key>WorkingDirectory</key><string>/ABSOLUTE/PATH/workbuddy-manager-lite</string>
+<key>EnvironmentVariables</key><dict><key>WB_LITE_MODE</key><string>true</string><key>WB2API_MODE</key><string>native</string><key>WB_MANAGER_HOST</key><string>127.0.0.1</string></dict>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+</dict></plist>

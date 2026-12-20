@@ -1,0 +1,58 @@
+--- a/internal/upstream/client.go	1969-12-31 16:00:00
++++ b/internal/upstream/client.go	2026-12-20 14:49:11
+@@ -17,6 +17,7 @@
+ 	"regexp"
+ 	"strings"
+ 	"sync"
++	"syscall"
+ 	"time"
+ 
+ 	"workbuddy2api/internal/auth"
+@@ -1195,6 +1196,16 @@
+ //   - 写回前重新校验快照一致性：若锁外期间另一 goroutine 已完成刷新（refreshToken
+ //     已变），本次结果直接采用（新 token 已生效），不再重复写回。
+ func (c *Client) RefreshToken(a *auth.Auth) error {
++	// refreshToken is single-use across processes. Hold the sidecar lock over
++	// disk re-read, refresh, and SaveAtomic so FastAPI and wb2api share one gate.
++	unlock, err := lockRefreshFile(a)
++	if err != nil {
++		return err
++	}
++	defer unlock()
++	if adoptNewerTokensFromDisk(a) {
++		return nil
++	}
+ 	key := a.UID
+ 	if key == "" {
+ 		// 无 UID 的临时 auth：退化为按对象指针去重，仍保证同一对象串行。
+@@ -1213,7 +1224,7 @@
+ 	c.refreshInFlight[key] = f
+ 	c.refreshMu.Unlock()
+ 
+-	err := c.refreshTokenOnce(a)
++	err = c.refreshTokenOnce(a)
+ 
+ 	c.refreshMu.Lock()
+ 	delete(c.refreshInFlight, key)
+@@ -1221,6 +1232,21 @@
+ 	f.err = err
+ 	close(f.done)
+ 	return err
++}
++
++func lockRefreshFile(a *auth.Auth) (func(), error) {
++	if a == nil || a.FilePath == "" {
++		return func() {}, nil
++	}
++	f, err := os.OpenFile(a.FilePath+".lock", os.O_CREATE|os.O_RDWR, 0600)
++	if err != nil {
++		return nil, fmt.Errorf("refresh lock: %w", err)
++	}
++	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
++		_ = f.Close()
++		return nil, fmt.Errorf("refresh flock: %w", err)
++	}
++	return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); _ = f.Close() }, nil
+ }
+ 
+ // refreshTokenOnce 单飞收敛后的实际刷新体（原 RefreshToken 两段式实现）。
