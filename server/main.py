@@ -19,7 +19,7 @@ from . import config, db, inflight, logsetup, redpacket, security, staticmime
 from .iputil import client_ip
 from .stdio_utf8 import force_utf8_stdio
 from .routers import (
-    accounts, accountrisk as accountrisk_router, anthropic, auth, balance, gateway, keys, logs,
+    accounts, accountrisk as accountrisk_router, anthropic, auth, balance, gateway, keys, lite, logs,
     maintenance, models,
     playground,
     pgsync as pgsync_router, redpackets, responses, security as security_router,
@@ -573,6 +573,7 @@ if config.GZIP_ENABLED:
 
 # ── 路由注册顺序很重要：先 API / 网关，最后挂静态文件 ──
 app.include_router(auth.router)
+app.include_router(lite.router)
 app.include_router(accounts.router)
 app.include_router(accountrisk_router.router)
 app.include_router(keys.router)
