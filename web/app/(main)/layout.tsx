@@ -1,14 +1,19 @@
 'use client';
 
 import {memo, useEffect} from 'react';
+import Link from 'next/link';
 import {useRouter} from 'next/navigation';
+import {Settings} from 'lucide-react';
 import {ManagementBar} from '@/components/common/layout/ManagementBar';
 import {CommandPalette} from '@/components/common/layout/CommandPalette';
 import {WhatsNewDialog} from '@/components/common/layout/WhatsNewDialog';
 import {LanguageToggle} from '@/components/common/layout/LanguageToggle';
 import {RealmToggle} from '@/components/common/layout/RealmToggle';
+import {LiteRouteGuard} from '@/components/common/layout/LiteRouteGuard';
 import {RealmProvider} from '@/lib/realm-context';
 import {useAuth} from '@/lib/auth-context';
+import {useLiteMode} from '@/lib/lite-mode';
+import {useT} from '@/lib/i18n/provider';
 
 const MemoizedManagementBar = memo(ManagementBar);
 
@@ -18,6 +23,8 @@ export default function MainLayout({
   children: React.ReactNode
 }) {
   const {me, loading} = useAuth();
+  const {liteMode} = useLiteMode();
+  const t = useT();
   const router = useRouter();
 
   // 仅在确认未登录时跳转；不阻塞内容渲染，避免每次切页闪一下
@@ -44,9 +51,21 @@ export default function MainLayout({
                 <div className="flex flex-wrap items-center justify-end gap-2">
                   <CommandPalette />
                   <LanguageToggle />
-                  <RealmToggle />
+                  {liteMode ? (
+                    <Link
+                      href="/settings/upstream"
+                      title={t('nav.settings')}
+                      aria-label={t('nav.settings')}
+                      className="inline-flex h-6 items-center gap-1.5 rounded-full border border-border/60 bg-muted/60 px-2.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                    >
+                      <Settings className="h-3 w-3 shrink-0" />
+                      <span className="hidden sm:inline">{t('nav.settings')}</span>
+                    </Link>
+                  ) : (
+                    <RealmToggle />
+                  )}
                 </div>
-                {children}
+                <LiteRouteGuard>{children}</LiteRouteGuard>
               </div>
             </div>
           </div>

@@ -14,6 +14,8 @@ import {usePathname} from 'next/navigation';
 import {SectionTabs, type SectionTabItem} from '@/components/common/layout/SectionTabs';
 import {BASE_PATH} from '@/lib/base-path';
 import {useT} from '@/lib/i18n/provider';
+import {useLiteMode} from '@/lib/lite-mode';
+import {isLiteAllowedPath} from '@/lib/lite-config';
 import {SECTION_NAV, sectionNavFromPath, type SectionNavIconKey} from '@/lib/section-nav';
 
 /**
@@ -46,6 +48,7 @@ const ICONS: Record<SectionNavIconKey, ReactNode> = {
 
 export function PageSectionTabs() {
   const t = useT();
+  const {liteMode} = useLiteMode();
   // `usePathname()` 在子路径部署下**带着**部署前缀，所以要把它交给解析函数剥掉
   // （本组件可以 import `BASE_PATH`；`section-nav.ts` 不能，它要保持零依赖，
   // 见那个文件顶部的说明）。
@@ -55,7 +58,14 @@ export function PageSectionTabs() {
   // 页面凭空长出两条指向别处的 Tab，比不渲染更糟（见 `sectionNavFromPath`）。
   if (!here) return null;
 
-  const items: SectionTabItem[] = SECTION_NAV[here.section].map((item) => ({
+  const rawItems = liteMode
+    ? SECTION_NAV[here.section].filter((item) => isLiteAllowedPath(item.href, ''))
+    : SECTION_NAV[here.section];
+
+  // Lite 模式下若该节只剩 1 项（如密钥页隐藏红包后），不再渲染冗余单条目 Tab 栏
+  if (liteMode && rawItems.length <= 1) return null;
+
+  const items: SectionTabItem[] = rawItems.map((item) => ({
     href: item.href,
     label: t(item.labelKey),
     icon: ICONS[item.iconKey],

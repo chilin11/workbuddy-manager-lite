@@ -4,10 +4,11 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 BIN="$ROOT/bin/wb2api"
 CONFIG="${WB_UPSTREAM_CONFIG:-$ROOT/upstream/config.json}"
 UPSTREAM="$ROOT/upstream"
-LOGDIR="$UPSTREAM/data"
+LOGDIR="${WB_UPSTREAM_LOGDIR:-$UPSTREAM/data}"
 AUTHDIR="${WB_AUTH_DIR:-$UPSTREAM/auths}"
-PIDFILE="$ROOT/data/wb2api.pid"
-mkdir -p "$LOGDIR" "$AUTHDIR" "$ROOT/data"
+DATADIR="${WB_DATA_DIR:-$ROOT/data}"
+PIDFILE="$DATADIR/wb2api.pid"
+mkdir -p "$(dirname -- "$CONFIG")" "$LOGDIR" "$AUTHDIR" "$DATADIR"
 chmod 700 "$AUTHDIR"
 [ -x "$BIN" ] || { echo "missing $BIN; run scripts/build_wb2api.sh" >&2; exit 1; }
 [ "${WB2API_MODE:-native}" = native ] || { echo 'WB2API_MODE must be native' >&2; exit 2; }
@@ -16,14 +17,18 @@ validate_listen() {
   case "$1" in 127.0.0.1:[0-9]* ) case "$1" in *[!0-9.:]*) return 1;; esac;; *) return 1;; esac
   port=${1#*:}; [ "$port" -ge 1 ] 2>/dev/null && [ "$port" -le 65535 ] 2>/dev/null
 }
-[ -z "${WB2A_LISTEN:-}" ] || validate_listen "$WB2A_LISTEN" || { echo 'WB2A_LISTEN must be 127.0.0.1:<port>' >&2; exit 3; }
+TARGET_LISTEN='127.0.0.1:7863'
+if [ -n "${WB2A_LISTEN:-}" ]; then
+  validate_listen "$WB2A_LISTEN" || { echo 'WB2A_LISTEN must be 127.0.0.1:<port>' >&2; exit 3; }
+  TARGET_LISTEN="$WB2A_LISTEN"
+fi
 unset WB2A_LISTEN
 if [ ! -f "$CONFIG" ]; then
-  python3 - "$CONFIG" "$AUTHDIR" "$LOGDIR" <<'PY'
+  python3 - "$CONFIG" "$AUTHDIR" "$LOGDIR" "$TARGET_LISTEN" <<'PY'
 import json, secrets, sys
-config, auth_dir, log_dir = sys.argv[1:]
+config, auth_dir, log_dir, listen = sys.argv[1:]
 doc = {
-    'listen': '127.0.0.1:7863',
+    'listen': listen,
     'api_key': secrets.token_urlsafe(24),
     'auth_dir': auth_dir,
     'state_file': log_dir + '/state.json',
@@ -41,8 +46,11 @@ validate_listen "$LISTEN" || { echo "wb2api listen must be 127.0.0.1:<port>, got
 if [ -f "$PIDFILE" ]; then
   old=$(cat "$PIDFILE" 2>/dev/null || true)
   if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then
-    command=$(ps -p "$old" -o command= 2>/dev/null || true)
-    case "$command" in *"$BIN"*) exit 0;; esac
+    if command=$(ps -p "$old" -o command= 2>/dev/null); then
+      case "$command" in *"$BIN"*) exit 0;; esac
+    elif lsof -a -p "$old" -d txt -Fn 2>/dev/null | grep -Fxq "n$BIN"; then
+      exit 0
+    fi
   fi
   rm -f "$PIDFILE"
 fi

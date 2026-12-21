@@ -1,13 +1,14 @@
 'use client';
 
-import {useCallback, useRef, useState} from 'react';
-import {ScrollText, RotateCcw, Trash2, ChevronLeft, ChevronRight, TriangleAlert} from 'lucide-react';
+import {useCallback, useEffect, useRef, useState} from 'react';
+import {ScrollText, RotateCcw, Trash2, ChevronLeft, ChevronRight, TriangleAlert, CalendarCheck} from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {notify} from '@/lib/toast';
 import {keyApi, logApi, accountApi} from '@/lib/api';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {useDebounced} from '@/lib/use-debounce';
-import type {Account, ApiKey, RequestLog} from '@/lib/types';
+import {checkinResultText} from '@/lib/tasklog-text';
+import type {Account, ApiKey, CheckinLog, RequestLog} from '@/lib/types';
 import {fmtCredit, fmtDateTime, fmtDateTimeMarked, fmtLatency, fmtMoney, fmtNumber} from '@/lib/format';
 import {PageHeader} from '@/components/common/layout/PageHeader';
 import {EmptyState} from '@/components/common/layout/EmptyState';
@@ -16,6 +17,7 @@ import {LoadError} from '@/components/common/states/LoadError';
 import {SkeletonBar} from '@/components/common/states/SkeletonBar';
 import {useAuth} from '@/lib/auth-context';
 import {useRealm} from '@/lib/realm-context';
+import {useLiteMode} from '@/lib/lite-mode';
 import {Button} from '@/components/ui/button';
 import {CopyButton} from '@/components/ui/copy-button';
 import {useT} from '@/lib/i18n/provider';
@@ -90,6 +92,7 @@ const UID8_RE = /^[A-Za-z0-9_-]{4,16}$/;
 const EMPTY_LOGS: RequestLog[] = [];
 const EMPTY_KEYS: ApiKey[] = [];
 const EMPTY_ACCOUNTS: Account[] = [];
+const EMPTY_CHECKIN_LOGS: CheckinLog[] = [];
 
 /**
  * 账号筛选下拉的选项：取账号列表的 uid 前 8 位作为值，与日志「账号」列里括号内的
@@ -214,8 +217,21 @@ export default function LogsPage() {
   const {isAdmin} = useAuth();
   // 日志随顶部版本切换：两个版本走不同账号池，混看会把两个池子的调用搅在一起
   const {realm} = useRealm();
+  const {liteMode} = useLiteMode();
+  const [liteTab, setLiteTab] = useState<'proxy' | 'checkin'>('proxy');
+  const [checkinDays, setCheckinDays] = useState(DEFAULT_DAYS);
+  const [checkinStatus, setCheckinStatus] = useState<'all' | 'ok' | 'error'>('all');
+  const [checkinAccount, setCheckinAccount] = useState('all');
   const [page, setPage] = useState(1);
   const [detail, setDetail] = useState<RequestLog | null>(null);
+
+  useEffect(() => {
+    if (!liteMode || typeof window === 'undefined') return;
+    const param = new URLSearchParams(window.location.search).get('tab');
+    if (param === 'checkin' || param === 'proxy') {
+      setLiteTab(param);
+    }
+  }, [liteMode]);
 
   const [keyId, setKeyId] = useState('all');
   const [status, setStatus] = useState('all');
@@ -332,6 +348,35 @@ export default function LogsPage() {
     reload: reloadAccounts,
   } = useAsyncAll({accounts: () => accountApi.list()}, []);
 
+  /** Lite 模式签到日志（切到签到 Tab 时加载，避免非 Lite 模式多发请求） */
+  const {
+    values: checkinValues,
+    errors: checkinErrors,
+    isInitialLoading: checkinInitialLoading,
+    isInitialFailed: checkinInitialFailed,
+    isRefreshing: checkinRefreshing,
+    reload: reloadCheckins,
+  } = useAsyncAll(
+    {
+      checkins: () =>
+        liteMode
+          ? accountApi.checkinLogs(200, 0, undefined, Number(checkinDays) || 7, realm)
+          : Promise.resolve(undefined),
+    },
+    [liteMode, realm],
+    [checkinDays],
+  );
+  const checkinLogs: CheckinLog[] = checkinValues.checkins?.items ?? EMPTY_CHECKIN_LOGS;
+  const filteredCheckinLogs = checkinLogs.filter((item) => {
+    if (checkinStatus === 'ok' && !item.success) return false;
+    if (checkinStatus === 'error' && item.success) return false;
+    if (checkinAccount !== 'all') {
+      const uid8 = (item.uid || '').slice(0, 8).toLowerCase();
+      if (uid8 !== checkinAccount) return false;
+    }
+    return true;
+  });
+
   /**
    * 账号回填自诊断（issue #232）。
    *
@@ -408,14 +453,16 @@ export default function LogsPage() {
     void reloadLogs();
     void reloadKeys();
     void reloadAccounts();
+    if (liteMode) void reloadCheckins();
     if (isAdmin) void reloadBackfill();
-  }, [reloadLogs, reloadKeys, reloadAccounts, reloadBackfill, isAdmin]);
+  }, [reloadLogs, reloadKeys, reloadAccounts, reloadCheckins, reloadBackfill, isAdmin, liteMode]);
 
   // 列表和账号诊断一起更新；后台回填恢复后横幅会自动消失。
   // useHeartbeat 在标签页隐藏时暂停，重新可见时立即刷新，不重置筛选条件。
   useHeartbeat(() => {
     void reloadLogs();
     void reloadAccounts();
+    if (liteMode) void reloadCheckins();
     if (isAdmin) void reloadBackfill();
   }, 60000);
 
@@ -459,11 +506,11 @@ export default function LogsPage() {
 
   const header = (
     <PageHeader
-      title={t('logs.title')}
-      description={t('logs.description')}
+      title={liteMode ? t('lite.logsTitle') : t('logs.title')}
+      description={liteMode ? t('lite.logsDesc') : t('logs.description')}
       actions={
         <>
-          {isAdmin && (
+          {isAdmin && (!liteMode || liteTab === 'proxy') && (
             <ConfirmDialog
               title={t('logs.clearTitle')}
               description={t('logs.clearDesc')}
@@ -487,6 +534,152 @@ export default function LogsPage() {
     />
   );
 
+  const liteTabBar = liteMode ? (
+    <div className="inline-flex w-fit items-center gap-1 rounded-full bg-muted p-1">
+      <button
+        type="button"
+        onClick={() => setLiteTab('checkin')}
+        className={
+          'inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ' +
+          (liteTab === 'checkin'
+            ? 'bg-background text-foreground shadow-sm'
+            : 'text-muted-foreground hover:text-foreground')
+        }
+      >
+        <CalendarCheck className="h-3.5 w-3.5" />
+        {t('lite.logsTabCheckin')}
+      </button>
+      <button
+        type="button"
+        onClick={() => setLiteTab('proxy')}
+        className={
+          'inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ' +
+          (liteTab === 'proxy'
+            ? 'bg-background text-foreground shadow-sm'
+            : 'text-muted-foreground hover:text-foreground')
+        }
+      >
+        <ScrollText className="h-3.5 w-3.5" />
+        {t('lite.logsTabProxy')}
+      </button>
+    </div>
+  ) : null;
+
+  if (liteMode && liteTab === 'checkin') {
+    const checkinFiltered = checkinDays !== DEFAULT_DAYS || checkinStatus !== 'all' || checkinAccount !== 'all';
+    return (
+      <div className="flex flex-col gap-4 md:gap-6" aria-busy={checkinRefreshing}>
+        {header}
+        {liteTabBar}
+
+        {'checkins' in checkinErrors && !checkinInitialFailed && (
+          <LoadError message={t('tasks.checkinLoadFailed')} onRetry={reloadCheckins} />
+        )}
+
+        <section className="rounded-[20px] bg-muted p-4">
+          <div className="grid grid-cols-2 items-end gap-3 md:grid-cols-4">
+            <div className="space-y-1.5">
+              <Label className="text-[11px] text-muted-foreground">{t('logs.filterRange')}</Label>
+              <Select value={checkinDays} onValueChange={setCheckinDays}>
+                <SelectTrigger className="bg-background" aria-label={t('logs.filterRange')}><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="1">{t('logs.last24h')}</SelectItem>
+                  <SelectItem value="7">{t('stats.last7')}</SelectItem>
+                  <SelectItem value="30">{t('stats.last30')}</SelectItem>
+                  <SelectItem value="90">{t('stats.last90')}</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-[11px] text-muted-foreground">{t('logs.filterAccount')}</Label>
+              <Select value={checkinAccount} onValueChange={setCheckinAccount}>
+                <SelectTrigger className="bg-background" aria-label={t('logs.filterAccount')}><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">{t('logs.allAccounts')}</SelectItem>
+                  {accountOptions.map((opt) => (
+                    <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-[11px] text-muted-foreground">{t('tasks.colResult')}</Label>
+              <Select value={checkinStatus} onValueChange={(v) => setCheckinStatus(v as 'all' | 'ok' | 'error')}>
+                <SelectTrigger className="bg-background" aria-label={t('tasks.colResult')}><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">{t('common.all')}</SelectItem>
+                  <SelectItem value="ok">{t('common.success')}</SelectItem>
+                  <SelectItem value="error">{t('common.failure')}</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <Button
+              variant="outline"
+              className="rounded-full"
+              disabled={!checkinFiltered}
+              onClick={() => {
+                setCheckinDays(DEFAULT_DAYS);
+                setCheckinStatus('all');
+                setCheckinAccount('all');
+              }}
+            >
+              <RotateCcw />
+              {t('logs.reset')}
+            </Button>
+          </div>
+        </section>
+
+        {checkinInitialFailed ? (
+          <LoadError variant="page" onRetry={reloadCheckins} />
+        ) : checkinInitialLoading ? (
+          <LogsTableSkeleton />
+        ) : (
+          <section className="overflow-hidden rounded-[20px] bg-muted">
+            <Table>
+              <TableHeader>
+                <TableRow className="border-b border-border/60 hover:bg-transparent">
+                  <TableHead className="pl-4 text-[11px] text-muted-foreground">{t('logs.colTime')}</TableHead>
+                  <TableHead className="text-[11px] text-muted-foreground">{t('tasks.colAccount')}</TableHead>
+                  <TableHead className="text-[11px] text-muted-foreground">{t('tasks.colResult')}</TableHead>
+                  <TableHead className="pr-4 text-[11px] text-muted-foreground">{t('lite.colReasonDetail')}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {filteredCheckinLogs.map((item) => (
+                  <TableRow key={item.id} className="border-b border-border/40">
+                    <TableCell className="pl-4 text-xs tabular-nums text-muted-foreground">
+                      {fmtDateTimeMarked(item.ts)}
+                    </TableCell>
+                    <TableCell className="text-xs font-medium">{item.nickname || item.uid || '—'}</TableCell>
+                    <TableCell>
+                      <Badge
+                        variant={item.success ? 'secondary' : 'destructive'}
+                        className={'rounded-full text-[11px] ' + (item.success ? 'text-emerald-600 dark:text-emerald-400' : '')}
+                      >
+                        {item.success ? t('common.success') : t('common.failure')}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="pr-4 text-xs text-muted-foreground" title={item.message}>
+                      {checkinResultText(item)}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+            {!filteredCheckinLogs.length && (
+              <EmptyState
+                icon={CalendarCheck}
+                title={t('tasks.checkinEmpty')}
+                description={t('lite.checkinLogsEmptyDesc')}
+                className="flex flex-col items-center justify-center py-14 text-center"
+              />
+            )}
+          </section>
+        )}
+      </div>
+    );
+  }
+
   /**
    * 首屏还没拿到日志：先给骨架，别先渲染「第 1 页 / 共 1 页」和「暂无日志」——
    * 那两句话在数据还在路上时都是错的。整页错误态同理：一份都没取到时，
@@ -496,6 +689,7 @@ export default function LogsPage() {
     return (
       <div className="flex flex-col gap-4 md:gap-6">
         {header}
+        {liteTabBar}
         {isInitialFailed ? (
           <LoadError variant="page" onRetry={retry} />
         ) : (
@@ -508,6 +702,7 @@ export default function LogsPage() {
   return (
     <div className="flex flex-col gap-4 md:gap-6" aria-busy={isRefreshing}>
       {header}
+      {liteTabBar}
 
       {/* 部分失败：已经显示出来的日志仍然是对的，只是可能不是最新的。
           用一条常驻提示说明，**不把表格顶掉**；下一次刷新成功后自动消失。 */}
@@ -534,7 +729,7 @@ export default function LogsPage() {
       )}
 
       <section className="rounded-[20px] bg-muted p-4">
-        <div className="grid grid-cols-2 items-end gap-3 md:grid-cols-7">
+        <div className={'grid grid-cols-2 items-end gap-3 ' + (liteMode ? 'md:grid-cols-5' : 'md:grid-cols-7')}>
           <div className="space-y-1.5">
             <Label className="text-[11px] text-muted-foreground">{t('logs.filterRange')}</Label>
             <Select value={days} onValueChange={(v) => { setDays(v); setPage(1); }}>
@@ -590,15 +785,19 @@ export default function LogsPage() {
               </SelectContent>
             </Select>
           </div>
-          <div className="space-y-1.5">
-            <Label className="text-[11px] text-muted-foreground">{t('nav.models')}</Label>
-            {/* 文本类防抖 400ms 后自动生效，没有「查询」按钮要按 */}
-            <Input value={model} onChange={(e) => setModel(e.target.value)} placeholder={t('common.all')} className="bg-background" />
-          </div>
-          <div className="space-y-1.5">
-            <Label className="text-[11px] text-muted-foreground">{t('logs.filterIp')}</Label>
-            <Input value={ip} onChange={(e) => setIp(e.target.value)} placeholder={t('common.all')} className="bg-background" />
-          </div>
+          {!liteMode && (
+            <>
+              <div className="space-y-1.5">
+                <Label className="text-[11px] text-muted-foreground">{t('nav.models')}</Label>
+                {/* 文本类防抖 400ms 后自动生效，没有「查询」按钮要按 */}
+                <Input value={model} onChange={(e) => setModel(e.target.value)} placeholder={t('common.all')} className="bg-background" />
+              </div>
+              <div className="space-y-1.5">
+                <Label className="text-[11px] text-muted-foreground">{t('logs.filterIp')}</Label>
+                <Input value={ip} onChange={(e) => setIp(e.target.value)} placeholder={t('common.all')} className="bg-background" />
+              </div>
+            </>
+          )}
           {/* 原来这里是「查询」按钮。七个筛选项现在都是改完即生效，那个按钮点了
               只会把同一份查询再打一次，所以换成「重置」——它才是有用的那个动作。
               没有筛选时置灰而不是隐藏：隐藏会让这一格塌掉、整排控件左右跳。 */}
@@ -617,6 +816,17 @@ export default function LogsPage() {
       <section className="overflow-hidden rounded-[20px] bg-muted">
         <Table>
           <TableHeader>
+            {liteMode ? (
+              <TableRow className="border-b border-border/60 hover:bg-transparent">
+                <TableHead className="pl-4 text-[11px] text-muted-foreground">{t('logs.colTime')}</TableHead>
+                <TableHead className="text-[11px] text-muted-foreground">{t('accounts.colStatus')}</TableHead>
+                <TableHead className="text-[11px] text-muted-foreground">{t('nav.keys')}</TableHead>
+                <TableHead className="text-[11px] text-muted-foreground">{t('logs.colAccount')}</TableHead>
+                <TableHead className="text-[11px] text-muted-foreground">{t('nav.models')}</TableHead>
+                <TableHead className="text-[11px] text-muted-foreground">{t('logs.colLatency')}</TableHead>
+                <TableHead className="pr-4 text-[11px] text-muted-foreground">{t('lite.colFailReason')}</TableHead>
+              </TableRow>
+            ) : (
             <TableRow className="border-b border-border/60 hover:bg-transparent">
               <TableHead className="pl-4 text-[11px] text-muted-foreground">{t('logs.colTime')}</TableHead>
               <TableHead className="text-[11px] text-muted-foreground">{t('nav.keys')}</TableHead>
@@ -637,9 +847,49 @@ export default function LogsPage() {
               </TableHead>
               <TableHead className="pr-4 text-[11px] text-muted-foreground">{t('metric.paid')}</TableHead>
             </TableRow>
+            )}
           </TableHeader>
           <TableBody>
-            {logs.map((l) => (
+            {liteMode
+              ? logs.map((l) => (
+                  <TableRow
+                    key={l.id}
+                    className="cursor-pointer border-b border-border/40"
+                    onClick={() => setDetail(l)}
+                  >
+                    <TableCell className="pl-4 text-xs tabular-nums text-muted-foreground">
+                      {fmtDateTimeMarked(l.ts)}
+                    </TableCell>
+                    <TableCell>
+                      {l.status >= 200 && l.status < 300 ? (
+                        <Badge variant="secondary" className="rounded-full text-emerald-600 dark:text-emerald-400">{l.status}</Badge>
+                      ) : l.status >= 400 && l.status < 500 ? (
+                        <Badge variant="secondary" className="rounded-full bg-amber-500/12 text-amber-600 dark:text-amber-400">
+                          {l.status || 'ERR'}
+                        </Badge>
+                      ) : (
+                        <Badge variant="destructive" className="rounded-full">{l.status || 'ERR'}</Badge>
+                      )}
+                    </TableCell>
+                    <TableCell className="text-xs">{l.key_name || '—'}</TableCell>
+                    <TableCell className="text-xs">
+                      <AccountCell account={l.account} notes={notesByUid8} noNote={t('accounts.noNote')} />
+                    </TableCell>
+                    <TableCell className="text-xs">
+                      {l.model || '—'}
+                      {l.mapped_model && l.mapped_model !== l.model && (
+                        <span className="ml-1 text-[11px] text-muted-foreground">→{l.mapped_model}</span>
+                      )}
+                    </TableCell>
+                    <TableCell className="text-xs tabular-nums text-muted-foreground">
+                      {fmtLatency(l.latency_ms)}
+                    </TableCell>
+                    <TableCell className="max-w-[260px] truncate pr-4 text-xs text-rose-600 dark:text-rose-400" title={l.error || undefined}>
+                      {l.error || <span className="text-muted-foreground/50">—</span>}
+                    </TableCell>
+                  </TableRow>
+                ))
+              : logs.map((l) => (
               <TableRow
                 key={l.id}
                 className="cursor-pointer border-b border-border/40"
@@ -822,7 +1072,36 @@ export default function LogsPage() {
           </DrawerHeader>
           {detail && (
             <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 pb-8 text-xs">
-              {([
+              {liteMode ? (
+                <>
+                  {([
+                    ['status', t('logs.rowStatus'), String(detail.status)],
+                    ['key', t('logs.rowKey'), detail.key_name || '—'],
+                    ['account', t('logs.rowAccount'), detail.account || t('logs.accountPending')],
+                    ['model', t('logs.rowModel'), detail.model || '—'],
+                    ['latency', t('logs.rowLatency'), fmtLatency(detail.latency_ms)],
+                    ['error', t('logs.rowError'), detail.error || '—'],
+                  ] as [string, string, string][]).map(([id, k, v]) => {
+                    const copyable = id === 'error' && v !== '—';
+                    return (
+                      <div key={id} className="flex items-start gap-3">
+                        <div className="w-28 shrink-0 text-muted-foreground">{k}</div>
+                        <div className="min-w-0 flex-1 break-all font-mono">{v}</div>
+                        {copyable && <CopyButton value={v} title={t('logs.copyField', {field: k})} className="-mt-1" />}
+                      </div>
+                    );
+                  })}
+                  <details className="mt-3 rounded-2xl bg-muted/70 p-3">
+                    <summary className="cursor-pointer select-none text-[11px] font-medium text-muted-foreground hover:text-foreground">
+                      {t('lite.viewTechnicalDetails')}
+                    </summary>
+                    <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] text-muted-foreground">
+                      {JSON.stringify(detail, null, 2)}
+                    </pre>
+                  </details>
+                </>
+              ) : (
+              ([
                 ['ip', t('logs.rowIp'), detail.ip],
                 ['key', t('logs.rowKey'), detail.key_name || '—'],
                 // 账号来自上游日志回填，可能比请求本身晚几秒；这里只能说
@@ -896,7 +1175,8 @@ export default function LogsPage() {
                     {copyable && <CopyButton value={v} title={t('logs.copyField', {field: k})} className="-mt-1" />}
                   </div>
                 );
-              })}
+              })
+              )}
             </div>
           )}
         </DrawerContent>

@@ -27,6 +27,7 @@ import {notify} from '@/lib/toast';
 import {useI18n, useT} from '@/lib/i18n/provider';
 import {RichText} from '@/lib/i18n/rich-text';
 import {useRealm} from '@/lib/realm-context';
+import {useLiteMode} from '@/lib/lite-mode';
 import {UpstreamReloadNotice} from '@/components/common/settings/UpstreamReloadNotice';
 import {Button} from '@/components/ui/button';
 import {Input} from '@/components/ui/input';
@@ -273,15 +274,18 @@ function UnifiedTaskRow({
  */
 export function RefreshPlanCard({onRan}: {onRan?: () => void}) {
   const t = useT();
+  const {liteMode} = useLiteMode();
   return (
     <section className="space-y-3 rounded-[20px] bg-muted px-3.5 py-3">
       <div className="flex items-center gap-2">
         <CalendarClock className="h-4 w-4 shrink-0 text-muted-foreground" />
-        <div className="text-sm font-medium">{t('tasks.planCardTitle')}</div>
+        <div className="text-sm font-medium">
+          {liteMode ? t('lite.autoCheckinTitle') : t('tasks.planCardTitle')}
+        </div>
       </div>
       <UpstreamReloadNotice />
-      <TokenPlanSection onRan={onRan} />
-      <div className="border-t border-border/60 pt-3">
+      {!liteMode && <TokenPlanSection onRan={onRan} />}
+      <div className={liteMode ? '' : 'border-t border-border/60 pt-3'}>
         <DailyTasksSection onRan={onRan} />
       </div>
     </section>
@@ -438,6 +442,7 @@ function draftOf(p: DailyPlan): DailyPlan {
 function DailyTasksSection({onRan}: {onRan?: () => void}) {
   const {t, tp} = useI18n();
   const {realm} = useRealm();
+  const {liteMode} = useLiteMode();
   const [plan, setPlan] = useState<DailyPlan | null>(null);
   const [draft, setDraft] = useState<DailyPlan | null>(null);
   const [upCfg, setUpCfg] = useState<UpstreamConfig | null>(null);
@@ -721,7 +726,7 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
           </div>
         )}
 
-        {realm === 'global' && (
+        {!liteMode && realm === 'global' && (
           <div className="mt-2 rounded-xl border border-sky-500/30 bg-sky-500/[0.07] p-3 text-[11px] leading-5">
             <div><RichText text={t('tasks.globalNoTasks')} /></div>
             <div className="mt-1"><RichText text={t('tasks.globalKeepalive')} /></div>
@@ -758,7 +763,7 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
           />
 
           {/* 2-4. 面板原生每日任务：领补偿 / 领奖 / 做任务（均只适用于国内版） */}
-          {realm === 'cn' && DAILY_TASKS.filter((item) => item.key !== 'checkin').map(({key, labelKey, noteKey, warn}) => {
+          {!liteMode && realm === 'cn' && DAILY_TASKS.filter((item) => item.key !== 'checkin').map(({key, labelKey, noteKey, warn}) => {
             const cfg = draft[key];
             const ranToday = (plan?.[key].last_run || '').startsWith(today);
             return (
@@ -785,7 +790,7 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
           })}
 
           {/* 5-9. 上游内置任务：完全复用同一 UnifiedTaskRow 组件与下拉控件 */}
-          {upReady ? (
+          {!liteMode && (upReady ? (
             <>
               {realm === 'cn' && (
                 <UnifiedTaskRow
@@ -900,12 +905,12 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
                 {t('state.retry')}
               </Button>
             </div>
-          ) : null}
+          ) : null)}
         </div>
       </div>
 
       {/* 底部独立「高级设置」区域：防风控随机延迟与账号间隔（与任务列表清晰区分） */}
-      {upReady && (
+      {!liteMode && upReady && (
         <div className="border-t border-border/60 pt-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-xs font-medium">{t('tasks.advancedPacingTitle')}</div>

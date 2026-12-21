@@ -48,7 +48,6 @@ from __future__ import annotations
 
 import asyncio
 import datetime
-import json
 import logging
 import time
 from pathlib import Path
@@ -56,7 +55,6 @@ from pathlib import Path
 from .. import config, db, upstreamsvc
 from . import taskpacing
 from . import tencent, wb2api
-from .filelock import file_lock
 from .errtext import err_text
 
 

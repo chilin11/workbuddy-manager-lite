@@ -13,6 +13,7 @@ import {
   DialogTitle,
 } from '@/components/animate-ui/radix/dialog';
 import {systemApi} from '@/lib/api';
+import {useLiteMode} from '@/lib/lite-mode';
 import {useI18n} from '@/lib/i18n/provider';
 import {RichText} from '@/lib/i18n/rich-text';
 import type {Changelog, ChangelogItem} from '@/lib/types';
@@ -136,11 +137,13 @@ function SectionHeader({title}: {title: string}) {
 
 export function WhatsNewDialog() {
   const {t} = useI18n();
+  const {liteMode} = useLiteMode();
   const router = useRouter();
   const [open, setOpen] = useState(false);
   const [data, setData] = useState<Changelog | null>(null);
 
   useEffect(() => {
+    if (liteMode) return;
     let alive = true;
     systemApi.changelog()
       .then((res) => {
@@ -152,7 +155,7 @@ export function WhatsNewDialog() {
       })
       .catch(() => { /* 拿不到就不弹，不当成错误打扰用户 */ });
     return () => { alive = false; };
-  }, []);
+  }, [liteMode]);
 
   function dismiss() {
     if (data?.current) writeSeen(data.current);

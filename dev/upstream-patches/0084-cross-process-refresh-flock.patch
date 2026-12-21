@@ -1,6 +1,72 @@
---- a/internal/upstream/client.go	2026-12-20 15:55:04
-+++ b/internal/upstream/client.go	2026-12-20 15:51:21
-@@ -14,9 +14,11 @@
+diff --git a/cmd/signin/main.go b/cmd/signin/main.go
+index 9560236..ab4c8c1 100644
+--- a/cmd/signin/main.go
++++ b/cmd/signin/main.go
+@@ -77,11 +77,7 @@ func main() {
+ 				failN++
+ 				continue
+ 			}
+-			// refresh 后写回文件（权限问题已修复）；落盘失败必须暴露，否则重启回旧 token
+-			a.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
+-			if err := a.SaveAtomic(); err != nil {
+-				log.Printf("signin %s save: %v", a.UID, err)
+-			}
++			// RefreshToken already persisted BackfillRealm + SaveAtomic inside the cross-process lock.
+ 		}
+ 
+ 		err = up.DailyCheckin(a)
+diff --git a/internal/scheduler/scheduler.go b/internal/scheduler/scheduler.go
+index ec30caf..5e8a3eb 100644
+--- a/internal/scheduler/scheduler.go
++++ b/internal/scheduler/scheduler.go
+@@ -561,13 +561,8 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 					out = append(out, oc)
+ 					continue
+ 				}
+-			} else {
+-				a.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
+-				if err := a.SaveAtomic(); err != nil {
+-					// 刷新成功但落盘失败：重启会用旧 token，必须暴露。
+-					log.Printf("checkin %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
+-				}
+ 			}
++			// RefreshToken already runs BackfillRealm + SaveAtomic inside the cross-process lock.
+ 		}
+ 		// 签到返回错误（含"今天已签到"）也继续查余额：余额恢复即可解冻账号。
+ 		// 瞬时失败（HTTP 5xx / 10001）先在原地退避重试，避免错过当天签到。
+@@ -1029,9 +1024,6 @@ func (s *Scheduler) runKeepalive(ctx context.Context) {
+ 		okN++
+ 		log.Printf("keepalive %s: ok", logfmt.Label(st.UID, st.Nickname))
+ 		s.cfg.Pool.ClearSessionDead(st.UID) // 刷新成功清误判计数，失败不该累计
+-		a.BackfillRealm()                   // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
+-		if err := a.SaveAtomic(); err != nil {
+-			log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
+-		}
++		// RefreshToken already persisted BackfillRealm + SaveAtomic inside the cross-process lock.
+ 	}
+ }
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index 68c4f10..54b933d 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -914,11 +914,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 				}
+ 				continue
+ 			}
+-			acct.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
+-			if err := acct.SaveAtomic(); err != nil {
+-				// 刷新成功但落盘失败：下次启动会用旧 token，必须暴露
+-				log.Printf("ERR: [server] chat refresh acct=%s: save auth failed: %v", logfmt.Label(acct.UID, acct.Nickname), err)
+-			}
++			// RefreshToken already persisted BackfillRealm + SaveAtomic inside the cross-process lock.
+ 		}
+ 
+ 		// 客户端 IP 透传（仅 PassthroughIP 开启）：按请求取首段作为参数传入 ChatStream，
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index bcb9085..70b5869 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -14,9 +14,11 @@ import (
  	"log"
  	"net/http"
  	"os"
@@ -12,7 +78,7 @@
  	"time"
  
  	"workbuddy2api/internal/auth"
-@@ -1201,9 +1203,11 @@
+@@ -1201,9 +1203,11 @@ type refreshFlight struct {
  func (c *Client) RefreshToken(a *auth.Auth) error {
  	key := a.UID
  	if key == "" {
@@ -25,7 +91,7 @@
  	c.refreshMu.Lock()
  	if c.refreshInFlight == nil {
  		c.refreshInFlight = make(map[string]*refreshFlight)
-@@ -1217,7 +1221,24 @@
+@@ -1217,7 +1221,25 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
  	c.refreshInFlight[key] = f
  	c.refreshMu.Unlock()
  
@@ -35,37 +101,55 @@
 +	if lockErr != nil {
 +		err = lockErr
 +	} else {
-+		if adoptNewerTokensFromDisk(a) {
++		adopted := adoptNewerTokensFromDisk(a)
++		if adopted {
 +			err = nil
 +		} else {
 +			err = c.refreshTokenOnce(a)
-+		}
-+		// SaveAtomic is inside the same cross-process critical section. The
-+		// caller must never be able to release .lock before the rotated RT is
-+		// durable on disk.
-+		if err == nil && a.FilePath != "" {
-+			err = a.SaveAtomic()
++			// SaveAtomic is inside the same cross-process critical section. The
++			// caller must never release .lock before the rotated RT is durable on disk.
++			if err == nil && a.FilePath != "" {
++				a.BackfillRealm()
++				err = a.SaveAtomic()
++			}
 +		}
 +		unlock()
 +	}
  
  	c.refreshMu.Lock()
  	delete(c.refreshInFlight, key)
-@@ -1225,6 +1246,26 @@
- 	f.err = err
- 	close(f.done)
+@@ -1227,6 +1249,45 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
  	return err
+ }
+ 
++func refreshLockPath(filePath string) string {
++	absPath, err := filepath.Abs(filePath)
++	if err != nil {
++		absPath = filePath
++	}
++	realDir := filepath.Dir(absPath)
++	if evalDir, evalErr := filepath.EvalSymlinks(realDir); evalErr == nil {
++		realDir = evalDir
++	}
++	realTarget := filepath.Join(realDir, filepath.Base(absPath))
++	if evalFile, evalErr := filepath.EvalSymlinks(absPath); evalErr == nil {
++		realTarget = evalFile
++		realDir = filepath.Dir(evalFile)
++	}
++	sum := sha256.Sum256([]byte(realTarget))
++	digest := fmt.Sprintf("%x", sum)[:16]
++	lockDir := filepath.Join(filepath.Dir(realDir), fmt.Sprintf(".wb-auth-locks-%d", os.Getuid()))
++	return filepath.Join(lockDir, fmt.Sprintf("%s-%s.lock", digest, filepath.Base(realTarget)))
 +}
 +
 +func lockRefreshFile(a *auth.Auth) (func(), error) {
 +	if a == nil || a.FilePath == "" {
 +		return func() {}, nil
 +	}
-+	dir := filepath.Dir(a.FilePath)
-+	if realDir, evalErr := filepath.EvalSymlinks(dir); evalErr == nil {
-+		dir = realDir
++	lockPath := refreshLockPath(a.FilePath)
++	if err := os.MkdirAll(filepath.Dir(lockPath), 0700); err != nil {
++		return nil, fmt.Errorf("refresh lock dir: %w", err)
 +	}
-+	lockPath := filepath.Join(dir, filepath.Base(a.FilePath)+".lock")
 +	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
 +	if err != nil {
 +		return nil, fmt.Errorf("refresh lock: %w", err)
@@ -75,40 +159,84 @@
 +		return nil, fmt.Errorf("refresh flock: %w", err)
 +	}
 +	return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); _ = f.Close() }, nil
- }
- 
++}
++
  // refreshTokenOnce 单飞收敛后的实际刷新体（原 RefreshToken 两段式实现）。
---- /dev/null	2026-12-20 15:55:04
-+++ b/internal/upstream/refresh_lock_test.go	2026-12-20 15:53:55
-@@ -0,0 +1,40 @@
+ // 12153（session dead）时回读磁盘采纳新 token 重试一次，覆盖双进程竞态。
+ func (c *Client) refreshTokenOnce(a *auth.Auth) (err error) {
+diff --git a/internal/upstream/refresh_lock_test.go b/internal/upstream/refresh_lock_test.go
+new file mode 100644
+index 0000000..317d5a0
+--- /dev/null
++++ b/internal/upstream/refresh_lock_test.go
+@@ -0,0 +1,140 @@
 +package upstream
 +
 +import (
++	"net/http"
 +	"os"
 +	"path/filepath"
++	"sync"
++	"sync/atomic"
 +	"testing"
++	"time"
 +
 +	"workbuddy2api/internal/auth"
 +)
 +
-+func TestRefreshLockCoversSaveAtomic(t *testing.T) {
++func TestRefreshTokenPersistsInsideCrossProcessLock(t *testing.T) {
 +	dir := t.TempDir()
-+	path := filepath.Join(dir, "workbuddy-test.json")
-+	a := &auth.Auth{UID: "u1", AccessToken: "old-at", RefreshToken: "old-rt", FilePath: path}
++	authDir := filepath.Join(dir, "auths")
++	if err := os.MkdirAll(authDir, 0700); err != nil {
++		t.Fatal(err)
++	}
++	path := filepath.Join(authDir, "workbuddy-test.json")
++
++	var calls atomic.Int32
++	c := testClient(func(r *http.Request) (*http.Response, error) {
++		calls.Add(1)
++		time.Sleep(30 * time.Millisecond)
++		return jsonResp(200, `{"code":0,"msg":"ok","data":{"accessToken":"new-at","refreshToken":"new-rt","expiresIn":3600}}`), nil
++	})
++
++	a := &auth.Auth{
++		UID:          "u1",
++		Domain:       "https://www.workbuddy.ai",
++		AccessToken:  "old-at",
++		RefreshToken: "old-rt",
++		FilePath:     path,
++	}
 +	if err := a.SaveAtomic(); err != nil {
 +		t.Fatal(err)
 +	}
-+	unlock, err := lockRefreshFile(a)
++
++	var wg sync.WaitGroup
++	errs := make(chan error, 4)
++	for range 4 {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			errs <- c.RefreshToken(a)
++		}()
++	}
++	wg.Wait()
++	close(errs)
++	for err := range errs {
++		if err != nil {
++			t.Fatalf("RefreshToken failed: %v", err)
++		}
++	}
++	if got := calls.Load(); got != 1 {
++		t.Fatalf("expected 1 upstream refresh call, got %d", got)
++	}
++	// Lock file must live outside authDir so auths/ stays clean.
++	entries, err := os.ReadDir(authDir)
 +	if err != nil {
 +		t.Fatal(err)
 +	}
-+	a.AccessToken = "new-at"
-+	a.RefreshToken = "new-rt"
-+	if err := a.SaveAtomic(); err != nil {
-+		unlock()
-+		t.Fatal(err)
++	if len(entries) != 1 || entries[0].Name() != "workbuddy-test.json" {
++		t.Fatalf("unexpected files in authDir: %v", entries)
 +	}
-+	unlock()
 +	raw, err := os.ReadFile(path)
 +	if err != nil {
 +		t.Fatal(err)
@@ -118,6 +246,67 @@
 +		t.Fatal(err)
 +	}
 +	if disk.RefreshToken != "new-rt" || disk.AccessToken != "new-at" {
-+		t.Fatalf("disk tokens rolled back: access=%q refresh=%q", disk.AccessToken, disk.RefreshToken)
++		t.Fatalf("disk tokens not persisted inside lock: access=%q refresh=%q", disk.AccessToken, disk.RefreshToken)
++	}
++}
++
++func TestRefreshTokenAdoptsDiskWithoutOverwriting(t *testing.T) {
++	dir := t.TempDir()
++	authDir := filepath.Join(dir, "auths")
++	if err := os.MkdirAll(authDir, 0700); err != nil {
++		t.Fatal(err)
++	}
++	path := filepath.Join(authDir, "workbuddy-test.json")
++
++	diskAuth := &auth.Auth{
++		UID:          "u1",
++		Domain:       "https://www.workbuddy.ai",
++		AccessToken:  "disk-at",
++		RefreshToken: "disk-rt",
++		ProxyName:    "proxy-jp",
++		FilePath:     path,
++	}
++	if err := diskAuth.SaveAtomic(); err != nil {
++		t.Fatal(err)
++	}
++	infoBefore, err := os.Stat(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	memAuth := &auth.Auth{
++		UID:          "u1",
++		Domain:       "https://www.workbuddy.ai",
++		AccessToken:  "stale-at",
++		RefreshToken: "stale-rt",
++		FilePath:     path,
++	}
++	c := testClient(func(r *http.Request) (*http.Response, error) {
++		t.Fatalf("remote refresh should not be called when disk already rotated")
++		return nil, nil
++	})
++	if err := c.RefreshToken(memAuth); err != nil {
++		t.Fatalf("expected disk adoption, got err: %v", err)
++	}
++	if memAuth.RefreshToken != "disk-rt" || memAuth.AccessToken != "disk-at" {
++		t.Fatalf("did not adopt disk tokens: access=%q refresh=%q", memAuth.AccessToken, memAuth.RefreshToken)
++	}
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	after, err := auth.Parse(raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if after.ProxyName != "proxy-jp" {
++		t.Fatalf("adopted branch overwrote disk metadata: proxy=%q", after.ProxyName)
++	}
++	infoAfter, err := os.Stat(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !infoAfter.ModTime().Equal(infoBefore.ModTime()) {
++		t.Fatalf("adopted branch unnecessarily rewrote disk file")
 +	}
 +}

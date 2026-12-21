@@ -1,6 +1,7 @@
 import axios, {AxiosError, type AxiosRequestConfig} from 'axios';
 import {BASE_PATH} from './base-path';
 import {t, tp} from './i18n';
+import type {LiteNetworkInfo} from './lite-config';
 import type {Realm} from './realm-context';
 import type {
   Account,
@@ -176,6 +177,25 @@ const put = async <T>(url: string, body?: unknown): Promise<T> =>
 const del = async <T>(url: string): Promise<T> => (await http.delete<T>(url)).data;
 
 /* ── 鉴权 ───────────────────────────────────────────── */
+export interface HealthzResponse {
+  ok: boolean;
+  service?: string;
+  lite_mode?: boolean;
+  default_realm?: Realm;
+}
+
+export const healthApi = {
+  /** 公开健康检查与模式探测（含 lite_mode 与 default_realm） */
+  healthz: () => get<HealthzResponse>('/api/healthz'),
+};
+
+export type {LiteNetworkInfo};
+
+export const liteApi = {
+  /** 管理员鉴权接口：获取监听配置与局域网接入地址列表 */
+  network: () => get<LiteNetworkInfo>('/api/lite/network'),
+};
+
 export const authApi = {
   me: () => get<Me>('/api/me'),
   login: (username: string, password: string) =>

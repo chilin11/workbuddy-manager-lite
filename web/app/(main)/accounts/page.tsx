@@ -31,6 +31,8 @@ import {
   FolderInput,
   TriangleAlert,
   ScanSearch,
+  Loader2,
+  LogIn,
 } from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {useAsyncAll} from '@/lib/use-async-data';
@@ -38,8 +40,10 @@ import {notify} from '@/lib/toast';
 import {accountApi, upstreamApi, upstreamsApi, errText} from '@/lib/api';
 import type {
   Account,
+  CheckinLog,
   CreditExpiry,
   CreditsMeta,
+  DailyPlan,
   UpstreamEndpoint,
   UpstreamStatus,
 } from '@/lib/types';
@@ -79,7 +83,7 @@ import {EmptyState} from '@/components/common/layout/EmptyState';
 import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
 import {LoadError} from '@/components/common/states/LoadError';
 import {SkeletonBar} from '@/components/common/states/SkeletonBar';
-import {AddAccountDialog} from '@/components/common/accounts/AddAccountDialog';
+import {AddAccountDialog, type ReloginTarget} from '@/components/common/accounts/AddAccountDialog';
 import {UploadAccountsButton} from '@/components/common/accounts/UploadAccountsButton';
 import {CreditCountdown} from '@/components/common/accounts/CreditCountdown';
 import {AccountNoteDialog} from '@/components/common/accounts/AccountNoteDialog';
@@ -94,6 +98,7 @@ import {ModelProbeDialog} from '@/components/common/accounts/ModelProbeDialog';
 import {AccountRiskWarnings} from '@/components/common/accounts/AccountRiskWarnings';
 import {useAuth} from '@/lib/auth-context';
 import {useRealm} from '@/lib/realm-context';
+import {useLiteMode} from '@/lib/lite-mode';
 import {useT} from '@/lib/i18n/provider';
 import {Button} from '@/components/ui/button';
 import {Badge} from '@/components/ui/badge';
@@ -166,10 +171,17 @@ function moveWithin(
 
 export default function AccountsPage() {
   const {realm, label: realmName} = useRealm();
+  const {liteMode} = useLiteMode();
   const t = useT();
   const {isAdmin} = useAuth();
   const [addOpen, setAddOpen] = useState(false);
+  const [reloginTarget, setReloginTarget] = useState<ReloginTarget | null>(null);
   const [queueOpen, setQueueOpen] = useState(false);
+  const [liteCheckinFilter, setLiteCheckinFilter] = useState<'all' | 'done' | 'pending' | 'relogin'>('all');
+  const [checkinFailures, setCheckinFailures] = useState<Record<string, string>>({});
+  const [checkinBatchFailed, setCheckinBatchFailed] = useState<number>(0);
+  const [liteCheckinLogs, setLiteCheckinLogs] = useState<CheckinLog[]>([]);
+  const [liteDailyPlan, setLiteDailyPlan] = useState<DailyPlan | null>(null);
   const [proxyRoutes, setProxyRoutes] = useState<string[] | null>(null);
   // 备注编辑（issue #67）：记的是**哪个账号**而不是布尔——弹窗要以该账号当前的
   // 备注为初值，否则会拿上一个账号的内容去保存。
@@ -207,6 +219,34 @@ export default function AccountsPage() {
     setSort(getAccountsSort());
     setSortDirection(getAccountsSortDirection());
   }, []);
+
+  // Lite 模式支持总览页点击签到卡片带入 ?checkin=done|pending|relogin
+  useEffect(() => {
+    if (!liteMode || typeof window === 'undefined') return;
+    const param = new URLSearchParams(window.location.search).get('checkin');
+    if (param === 'done' || param === 'pending' || param === 'relogin') {
+      setLiteCheckinFilter(param);
+    }
+  }, [liteMode]);
+
+  // Lite 模式补充读取最近签到记录与自动签到时间（失败静默，不阻塞账号列表）
+  const reloadLiteMeta = useCallback(async () => {
+    if (!liteMode) return;
+    const [logsRes, planRes] = await Promise.allSettled([
+      accountApi.checkinLogs(100, 0, undefined, 30, realm),
+      accountApi.dailyPlan(),
+    ]);
+    if (logsRes.status === 'fulfilled') {
+      setLiteCheckinLogs(logsRes.value.items ?? []);
+    }
+    if (planRes.status === 'fulfilled') {
+      setLiteDailyPlan(planRes.value);
+    }
+  }, [liteMode, realm]);
+
+  useEffect(() => {
+    void reloadLiteMeta();
+  }, [reloadLiteMeta]);
   /**
    * 自定义顺序（拖拽排序）：uid 数组，存在**服务端**（server/services/accountorder.py）。
    *
@@ -312,8 +352,9 @@ export default function AccountsPage() {
    */
   const reloadAll = useCallback(async () => {
     const [a, b, c] = await Promise.all([reload(), poolStatus.reload(), groupList.reload()]);
+    void reloadLiteMeta();
     return a && b && c;
-  }, [reload, poolStatus.reload, groupList.reload]);
+  }, [reload, poolStatus.reload, groupList.reload, reloadLiteMeta]);
 
   // 打开页面时自动拉一次实时积分：上游 /status 的 credits 可能滞后数小时，
   // 首次进入应展示真实余额。服务端有 TTL 缓存，重复进入不会频繁请求。
@@ -437,9 +478,11 @@ export default function AccountsPage() {
   /** 批量签到：逐账号记录结果 */
   const checkinAll = useCallback(async () => {
     setCheckinAllBusy(true);
+    setCheckinBatchFailed(0);
     try {
       const r = await accountApi.checkinAll(groupId);
       const failed = r.total - r.succeeded;
+      setCheckinBatchFailed(failed > 0 ? failed : 0);
       // 两类账号都不计入分母，各自补一句说明，否则用户会以为漏签了：
       //   skipped — 账号不支持签到（如企业账号），点多少次都是「已跳过」
       //   already — 今天已经签过，本次没再打上游（这正是「不重复签到」的效果）
@@ -535,24 +578,61 @@ export default function AccountsPage() {
     [visible, q],
   );
 
+  const liteCheckinCategory = useCallback((a: Account): 'done' | 'pending' | 'relogin' | 'other' => {
+    const tier = availabilityOf(a);
+    if (needsRelogin(a) || tier === 'needsRelogin' || tier === 'expired' || tier === 'disabled') {
+      return 'relogin';
+    }
+    if (a.disabled_by_panel === true || a.checkin_supported === false) {
+      return 'other';
+    }
+    return a.checkin_today != null ? 'done' : 'pending';
+  }, []);
+
+  const liteCheckinCounts = useMemo(() => {
+    const searched = visible.filter((a) => matchesQuery(a, q));
+    const c = {all: searched.length, done: 0, pending: 0, relogin: 0};
+    for (const a of searched) {
+      const cat = liteCheckinCategory(a);
+      if (cat === 'done') c.done += 1;
+      else if (cat === 'pending') c.pending += 1;
+      else if (cat === 'relogin') c.relogin += 1;
+    }
+    return c;
+  }, [visible, q, liteCheckinCategory]);
+
+  const lastCheckinByUid = useMemo(() => {
+    const map = new Map<string, CheckinLog>();
+    for (const log of liteCheckinLogs) {
+      if (log.uid && !map.has(log.uid)) {
+        map.set(log.uid, log);
+      }
+    }
+    return map;
+  }, [liteCheckinLogs]);
+
+  const autoCheckinText = liteDailyPlan?.checkin?.enabled
+    ? `${String(liteDailyPlan.checkin.hour).padStart(2, '0')}:00`
+    : t('lite.autoCheckinOff');
+
   /**
    * 搜索 + 状态筛选 + 排序之后的结果（还没分页）。
    *
    * `creditOf` 必须带上刚查到的**实时**积分：排序用的得是用户看到的那份数字，
    * 否则会出现「按积分排序、显示出来的数值顺序却是乱的」——而且不报错。
    */
-  const filtered = useMemo(
-    () =>
-      selectAccounts(visible, {q, group: statusGroup, sort, direction: sortDirection}, {
-        groupOf,
-        creditOf: (a) => liveCredits[a.uid] ?? a.credits ?? null,
-        orderRank: (a) => {
-          const i = manualOrder.indexOf(a.uid);
-          return i < 0 ? null : i;
-        },
-      }),
-    [visible, q, statusGroup, sort, sortDirection, liveCredits, manualOrder],
-  );
+  const filtered = useMemo(() => {
+    const base = selectAccounts(visible, {q, group: liteMode ? 'all' : statusGroup, sort, direction: sortDirection}, {
+      groupOf,
+      creditOf: (a) => liveCredits[a.uid] ?? a.credits ?? null,
+      orderRank: (a) => {
+        const i = manualOrder.indexOf(a.uid);
+        return i < 0 ? null : i;
+      },
+    });
+    if (!liteMode || liteCheckinFilter === 'all') return base;
+    return base.filter((a) => liteCheckinCategory(a) === liteCheckinFilter);
+  }, [visible, q, liteMode, statusGroup, liteCheckinFilter, liteCheckinCategory, sort, sortDirection, liveCredits, manualOrder]);
 
   /**
    * 读回「每页多少个」偏好。读不到 / 值不合法就保持默认。
@@ -726,6 +806,7 @@ export default function AccountsPage() {
   function clearListFilters() {
     setQ('');
     setStatusGroup('all');
+    setLiteCheckinFilter('all');
     setSort('default');
     setSortDirection('asc');
     setAccountsSort('default');
@@ -1526,6 +1607,233 @@ export default function AccountsPage() {
     );
   }
 
+  /** Lite 模式单账号签到：记录失败原因（含 12153 提示）并立即刷新状态 */
+  async function runLiteCheckin(a: Account) {
+    setBusyFile(a.file);
+    try {
+      const res = await accountApi.checkin(a.file, groupId);
+      const ok = res.code === 0 || res.already === true;
+      if (ok) {
+        setCheckinFailures((prev) => {
+          const next = {...prev};
+          delete next[a.uid];
+          return next;
+        });
+        if (typeof res.credits === 'number') {
+          setLiveCredits((prev) => ({...prev, [a.uid]: res.credits as number}));
+        }
+        notify.ok(res.message || t('accounts.opDone'));
+      } else {
+        const msg = res.message || t('lite.checkinFailed');
+        setCheckinFailures((prev) => ({...prev, [a.uid]: msg}));
+        notify.err(msg);
+      }
+      await reloadAll();
+      window.dispatchEvent(new Event('workbuddy-manager:accounts-changed'));
+    } catch (e) {
+      const msg = errText(e);
+      setCheckinFailures((prev) => ({...prev, [a.uid]: msg}));
+      notify.err(msg);
+    } finally {
+      setBusyFile(null);
+    }
+  }
+
+  /** Lite 模式今日签到状态徽章（明确区分 7 态：签到中/需重登/已停用/状态未知/已签到/签到失败/待签到） */
+  function renderLiteCheckinStatus(a: Account) {
+    const tier = availabilityOf(a);
+    const busy = busyFile === a.file;
+    const latestLog = lastCheckinByUid.get(a.uid);
+    const failReason = checkinFailures[a.uid] || (latestLog && !latestLog.success ? latestLog.message : '');
+
+    if (busy) {
+      return (
+        <Badge variant="secondary" className="gap-1 rounded-full text-blue-600 dark:text-blue-400">
+          <Loader2 className="h-3 w-3 animate-spin" />
+          {t('lite.statusCheckingIn')}
+        </Badge>
+      );
+    }
+    if (needsRelogin(a) || tier === 'needsRelogin' || tier === 'expired' || tier === 'disabled') {
+      return (
+        <Badge
+          variant="secondary"
+          className="rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300"
+          title={a.disabled_reason || t('accounts.badgeNeedsReloginTitle')}
+        >
+          {t('lite.statusNeedsRelogin')}
+        </Badge>
+      );
+    }
+    if (a.disabled_by_panel === true || a.manual_disabled === true) {
+      return (
+        <Badge variant="secondary" className="rounded-full text-muted-foreground">
+          {t('lite.statusDisabled')}
+        </Badge>
+      );
+    }
+    if (tier === 'unknown') {
+      return (
+        <Badge variant="secondary" className="rounded-full text-muted-foreground">
+          {t('lite.statusUnknown')}
+        </Badge>
+      );
+    }
+    if (a.checkin_today != null) {
+      return (
+        <div className="flex flex-col items-start gap-0.5">
+          <Badge variant="secondary" className="rounded-full text-emerald-600 dark:text-emerald-400">
+            {t('lite.statusCheckedIn')}
+          </Badge>
+          <span className="text-[10px] tabular-nums text-muted-foreground">
+            {fmtDateTime(a.checkin_today)}
+          </span>
+        </div>
+      );
+    }
+    if (failReason) {
+      return (
+        <div className="flex flex-col items-start gap-0.5">
+          <Badge variant="destructive" className="rounded-full" title={failReason}>
+            {t('lite.statusCheckinFailed')}
+          </Badge>
+          <span className="max-w-[180px] truncate text-[10px] text-rose-600 dark:text-rose-400" title={failReason}>
+            {failReason}
+          </span>
+        </div>
+      );
+    }
+    return (
+      <Badge variant="outline" className="rounded-full text-blue-600 dark:text-blue-400">
+        {t('lite.statusPending')}
+      </Badge>
+    );
+  }
+
+  /** Lite 模式精简操作组：聚焦签到 / 重新登录 / 刷新余额 / 备注 / 停用 / 删除 */
+  function renderLiteActions(a: Account) {
+    const busy = busyFile === a.file;
+    const tier = availabilityOf(a);
+    const mustRelogin = needsRelogin(a) || tier === 'needsRelogin' || tier === 'expired' || tier === 'disabled';
+    const paused = a.disabled_by_panel === true;
+    const viaBit = a.manual_disabled === true;
+    const stopped = paused || viaBit || a.disabled === true;
+    const canCheckin = a.checkin_supported !== false;
+    const checkinDone = a.checkin_today != null;
+    const latestLog = lastCheckinByUid.get(a.uid);
+    const hasFailed = Boolean(checkinFailures[a.uid] || (latestLog && !latestLog.success && !checkinDone));
+
+    return (
+      <div className="flex flex-wrap items-center justify-end gap-1">
+        {mustRelogin ? (
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7 rounded-full border-amber-500/40 px-2.5 text-[11px] text-amber-700 hover:bg-amber-500/10 dark:text-amber-300"
+            disabled={busy || isAccountBanned(a)}
+            onClick={() => {
+              setReloginTarget({
+                uid: a.uid,
+                nickname: a.nickname,
+                realm: a.realm ?? realm,
+                file: a.file,
+                panel_disabled: a.disabled_by_panel === true,
+              });
+              setAddOpen(true);
+            }}
+          >
+            <LogIn className="h-3 w-3" />
+            {t('lite.actionRelogin')}
+          </Button>
+        ) : (!paused && canCheckin) ? (
+          <Button
+            size="sm"
+            variant={checkinDone ? 'ghost' : 'outline'}
+            className={
+              'h-7 rounded-full px-2.5 text-[11px] ' +
+              (checkinDone
+                ? 'text-emerald-600 disabled:opacity-100 dark:text-emerald-400'
+                : '')
+            }
+            disabled={busy || checkinDone}
+            onClick={() => void runLiteCheckin(a)}
+          >
+            {busy ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : checkinDone ? (
+              <Check className="h-3 w-3" />
+            ) : (
+              <Gift className="h-3 w-3" />
+            )}
+            {busy
+              ? t('lite.statusCheckingIn')
+              : checkinDone
+                ? t('lite.statusCheckedIn')
+                : hasFailed
+                  ? t('state.retry')
+                  : t('accounts.checkin')}
+          </Button>
+        ) : null}
+
+        {!paused && !mustRelogin && (
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7 rounded-md"
+            title={t('accounts.refreshOneCredits')}
+            disabled={busy}
+            onClick={() => void refreshOneCredits(a.file)}
+          >
+            <Coins className="h-3.5 w-3.5" />
+          </Button>
+        )}
+
+        <Button
+          variant="ghost"
+          size="icon"
+          className="h-7 w-7 rounded-md"
+          title={a.note ? t('accounts.noteEditTitle') : t('accounts.noteAdd')}
+          disabled={busy}
+          onClick={() => setNoteTarget(a)}
+        >
+          <StickyNote className={'h-3.5 w-3.5 ' + (a.note ? 'text-amber-600 dark:text-amber-400' : '')} />
+        </Button>
+
+        <Button
+          variant="ghost"
+          size="icon"
+          className={
+            'h-7 w-7 rounded-md ' +
+            (stopped ? 'text-emerald-600 hover:text-emerald-600' : 'text-amber-600 hover:text-amber-600')
+          }
+          title={isAccountBanned(a) ? t('accounts.bannedHint') : stopped ? t('accounts.enableTitle') : t('accounts.disableTitle')}
+          disabled={busy || isAccountBanned(a)}
+          onClick={() => run(
+            a.file,
+            () => accountApi.setDisabled(a.file, !stopped, groupId),
+            stopped ? t('accounts.enabled') : (viaBit ? t('accounts.manualDisabled') : t('accounts.disabled')),
+          )}
+        >
+          {stopped ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+        </Button>
+
+        <ConfirmDialog
+          title={t('accounts.deleteTitle')}
+          description={t('accounts.deleteDesc', {name: a.nickname || a.uid})}
+          contentClassName="max-w-[min(380px,calc(100%-2rem))] sm:max-w-[380px]"
+          confirmText={t('accounts.delete')}
+          destructive
+          onConfirm={() => run(a.file, () => accountApi.remove(a.file, groupId), t('accounts.deleted'))}
+          trigger={
+            <Button variant="ghost" size="icon" className="h-7 w-7 rounded-md text-red-500 hover:text-red-600" title={t('accounts.delete')}>
+              <Trash2 className="h-3.5 w-3.5" />
+            </Button>
+          }
+        />
+      </div>
+    );
+  }
+
   /** 头像（首字母） */
   function renderAvatar(a: Account) {
     return (
@@ -1544,16 +1852,18 @@ export default function AccountsPage() {
     <div className="flex flex-col gap-4 md:gap-6" aria-busy={isRefreshing}>
       <PageHeader
         stacked
-        title={t('accounts.title')}
+        title={liteMode ? t('lite.accountsTitle') : t('accounts.title')}
         description={
-          realm === 'global'
-            ? t('accounts.descGlobal')
-            : t('accounts.descCn')
+          liteMode
+            ? t('lite.accountsDesc')
+            : realm === 'global'
+              ? t('accounts.descGlobal')
+              : t('accounts.descCn')
         }
         actions={
           <>
             {/* 「强制重启」= 重启上游容器（确认后执行）。 */}
-            {isAdmin && (
+            {!liteMode && isAdmin && (
               <ConfirmDialog
                 title={t('accounts.restartTitle')}
                 description={t('accounts.restartDesc')}
@@ -1589,7 +1899,7 @@ export default function AccountsPage() {
             {/* 「一键刷新令牌」= 对所有账号真实续期 accessToken（逐个用 refreshToken
                 换新令牌），末尾只重载一次上游。与逐行那个 KeyRound 按钮同一套实现，
                 只是批量跑——账号多了不用挨个点。只有管理员能调（改的是凭证）。 */}
-            {isAdmin && (
+            {!liteMode && isAdmin && (
               <Button
                 size="sm"
                 variant="outline"
@@ -1603,7 +1913,7 @@ export default function AccountsPage() {
                 <span className="sm:hidden">{t('accounts.refreshTokensShort')}</span>
               </Button>
             )}
-            {isAdmin && (
+            {!liteMode && isAdmin && (
               <Button
                 size="sm"
                 variant="outline"
@@ -1645,7 +1955,7 @@ export default function AccountsPage() {
                 )}
               </Button>
             )}
-            {isAdmin && (
+            {isAdmin && (!liteMode || blockedCount > 0) && (
               <span className="relative inline-flex">
                 <Button
                   size="sm"
@@ -1663,7 +1973,7 @@ export default function AccountsPage() {
                 {/* 新功能角标（issue 约定：为新 UI 功能加红色 NEW 角标，稳定后移除）。
                     只在存在封禁账号、队列真正有内容时显示——没有待解封账号时
                     光秃秃的 NEW 没有引导意义。 */}
-                {blockedCount > 0 && (
+                {!liteMode && blockedCount > 0 && (
                   <span className="pointer-events-none absolute -right-1.5 -top-1.5 z-10 rounded-full bg-red-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white">
                     NEW
                   </span>
@@ -1674,7 +1984,14 @@ export default function AccountsPage() {
               <UploadAccountsButton upstreamId={groupId} groups={groups} onSuccess={reloadAll} />
             )}
             {isAdmin && (
-              <Button size="sm" className="rounded-full" onClick={() => setAddOpen(true)}>
+              <Button
+                size="sm"
+                className="rounded-full"
+                onClick={() => {
+                  setReloginTarget(null);
+                  setAddOpen(true);
+                }}
+              >
                 <Plus />
                 {t('accounts.addAccount')}
               </Button>
@@ -1695,8 +2012,27 @@ export default function AccountsPage() {
           从右边跳到左边，看起来像按钮错位（issue #337）。
           本页没有早返回的整页守卫（取不到账号时只在下面给错误态）。 */}
       <PageSectionTabs />
-      <AccountRiskWarnings upstreamId={groupId} activeOnly />
+      {!liteMode && <AccountRiskWarnings upstreamId={groupId} activeOnly />}
 
+      {liteMode && checkinBatchFailed > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[20px] border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+          <div className="flex items-center gap-2">
+            <TriangleAlert className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>{t('lite.batchCheckinPartialBanner', {n: checkinBatchFailed})}</span>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-6 rounded-full px-2 text-[11px]"
+            onClick={() => setCheckinBatchFailed(0)}
+          >
+            {t('common.close')}
+          </Button>
+        </div>
+      )}
+
+      {!liteMode && (
       <div className="flex flex-wrap items-center gap-2">
           <Button
             variant={groupId == null ? 'default' : 'outline'}
@@ -1747,6 +2083,7 @@ export default function AccountsPage() {
             />
           )}
       </div>
+      )}
       {groupInfo && !groupInfo.manageable && groupId != null && (
         <p className="px-1 text-[11px] leading-4 text-muted-foreground">
           {t('accounts.groupNoDir', {name: groupInfo.name})}
@@ -1819,20 +2156,40 @@ export default function AccountsPage() {
             <div className="-mx-0.5 flex flex-wrap items-center gap-1.5 overflow-x-auto px-0.5 pb-0.5">
               <span className="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
                 <Coins className="h-3.5 w-3.5" />
-                {t('accounts.colStatus')}
+                {liteMode ? t('lite.colCheckinStatus') : t('accounts.colStatus')}
               </span>
-              {(['all', ...AVAILABILITY_GROUPS] as const).map((g) => (
-                <Button
-                  key={g}
-                  variant={statusGroup === g ? 'default' : 'outline'}
-                  size="sm"
-                  className="h-7 shrink-0 rounded-full px-2.5 text-[11px]"
-                  onClick={() => { setStatusGroup(g); setPage(1); }}
-                >
-                  {g === 'all' ? t('common.all') : t(availabilityGroupLabelKey(g))}
-                  <span className="ml-1 tabular-nums opacity-70">{counts[g]}</span>
-                </Button>
-              ))}
+              {liteMode ? (
+                ([
+                  ['all', t('common.all'), liteCheckinCounts.all],
+                  ['done', t('lite.checkinDone'), liteCheckinCounts.done],
+                  ['pending', t('lite.checkinPending'), liteCheckinCounts.pending],
+                  ['relogin', t('lite.checkinNeedsRelogin'), liteCheckinCounts.relogin],
+                ] as const).map(([key, label, count]) => (
+                  <Button
+                    key={key}
+                    variant={liteCheckinFilter === key ? 'default' : 'outline'}
+                    size="sm"
+                    className="h-7 shrink-0 rounded-full px-2.5 text-[11px]"
+                    onClick={() => { setLiteCheckinFilter(key); setPage(1); }}
+                  >
+                    {label}
+                    <span className="ml-1 tabular-nums opacity-70">{count}</span>
+                  </Button>
+                ))
+              ) : (
+                (['all', ...AVAILABILITY_GROUPS] as const).map((g) => (
+                  <Button
+                    key={g}
+                    variant={statusGroup === g ? 'default' : 'outline'}
+                    size="sm"
+                    className="h-7 shrink-0 rounded-full px-2.5 text-[11px]"
+                    onClick={() => { setStatusGroup(g); setPage(1); }}
+                  >
+                    {g === 'all' ? t('common.all') : t(availabilityGroupLabelKey(g))}
+                    <span className="ml-1 tabular-nums opacity-70">{counts[g]}</span>
+                  </Button>
+                ))
+              )}
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-1.5">
               <ArrowUpDown className="h-3.5 w-3.5 text-muted-foreground" />
@@ -1912,9 +2269,15 @@ export default function AccountsPage() {
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center justify-end gap-1.5">
-                  {renderSkipTasksBadge(a)}
-                  {renderStatus(a)}
-                  {renderModelLimit(a)}
+                  {liteMode ? (
+                    renderLiteCheckinStatus(a)
+                  ) : (
+                    <>
+                      {renderSkipTasksBadge(a)}
+                      {renderStatus(a)}
+                      {renderModelLimit(a)}
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -1936,13 +2299,19 @@ export default function AccountsPage() {
                   <Coins className="h-3.5 w-3.5 text-muted-foreground" />
                   {renderCredits(a)}
                 </div>
-                {renderExpiry(a)}
+                {liteMode ? (
+                  <div className="text-right text-[11px] text-muted-foreground">
+                    <div>{t('lite.colAutoCheckin')}: {autoCheckinText}</div>
+                  </div>
+                ) : (
+                  renderExpiry(a)
+                )}
               </div>
 
-              {hasProxyUi && (
+              {!liteMode && hasProxyUi && (
                 <div className="flex items-center gap-2 text-xs"><span className="text-muted-foreground">{t('accounts.proxyLine')}</span>{renderProxy(a)}</div>
               )}
-              {isAdmin && renderActions(a)}
+              {isAdmin && (liteMode ? renderLiteActions(a) : renderActions(a))}
             </div>
           ))}
         </div>
@@ -1956,6 +2325,60 @@ export default function AccountsPage() {
             固定布局把「列宽」从内容手里拿走：内容超宽就在本列内省略 / 换行，
             表格永远等于容器宽度，不再需要横向拖动。 */}
         <div className="hidden md:block">
+        {liteMode ? (
+          <Table className="table-fixed wb-first-left [&_td]:overflow-hidden">
+            <TableHeader>
+              <TableRow className="border-b border-border/60 hover:bg-transparent">
+                <TableHead className="w-[20%] pl-4 text-[11px] text-muted-foreground">{t('accounts.colNickname')}</TableHead>
+                <TableHead className="w-[18%] text-[11px] text-muted-foreground">{t('lite.colCheckinStatus')}</TableHead>
+                <TableHead className="w-[15%] text-[11px] text-muted-foreground">{t('metric.credits')}</TableHead>
+                <TableHead className="w-[15%] text-[11px] text-muted-foreground">{t('lite.colLastCheckin')}</TableHead>
+                <TableHead className="w-[12%] text-[11px] text-muted-foreground">{t('lite.colAutoCheckin')}</TableHead>
+                {isAdmin && <TableHead className="w-[240px] whitespace-nowrap pr-4 text-right text-[11px] text-muted-foreground">{t('accounts.colActions')}</TableHead>}
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {paged.rows.map((a) => {
+                const lastLog = lastCheckinByUid.get(a.uid);
+                const lastTs = a.checkin_today ?? lastLog?.ts ?? null;
+                return (
+                  <TableRow key={a.file} data-uid={a.uid} className="border-b border-border/40">
+                    <TableCell className="pl-4">
+                      <div className="flex items-center gap-2.5">
+                        {renderAvatar(a)}
+                        <div className="min-w-0">
+                          <div className={'truncate text-sm font-medium ' + (a.is_expired ? 'text-muted-foreground' : '')}>
+                            {a.nickname || t('accounts.unnamed')}
+                          </div>
+                          {a.note ? (
+                            <div className="truncate text-[11px] text-muted-foreground" title={a.note}>
+                              {t('accounts.noteLabel')}{a.note}
+                            </div>
+                          ) : (
+                            <div className="truncate font-mono text-[10px] text-muted-foreground/70" title={a.uid}>
+                              {a.uid}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </TableCell>
+                    <TableCell>{renderLiteCheckinStatus(a)}</TableCell>
+                    <TableCell>{renderCredits(a)}</TableCell>
+                    <TableCell className="text-xs tabular-nums text-muted-foreground">
+                      {lastTs ? fmtDateTime(lastTs) : '—'}
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-foreground">
+                      <Link href="/tasks" className="hover:text-foreground hover:underline tabular-nums">
+                        {autoCheckinText}
+                      </Link>
+                    </TableCell>
+                    {isAdmin && <TableCell className="whitespace-nowrap pr-4">{renderLiteActions(a)}</TableCell>}
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        ) : (
         <Table className="table-fixed wb-first-left [&_td]:overflow-hidden">
           <TableHeader>
             <TableRow className="border-b border-border/60 hover:bg-transparent">
@@ -2027,6 +2450,7 @@ export default function AccountsPage() {
             ))}
           </TableBody>
         </Table>
+        )}
         </div>
 
         {/*
@@ -2041,12 +2465,18 @@ export default function AccountsPage() {
         {noAccountsAtAll ? (
           <EmptyState
             icon={Users}
-            title={t('accounts.emptyTitle')}
-            description={isAdmin ? t('accounts.emptyDescAdmin') : t('accounts.emptyDescViewer')}
+            title={liteMode ? t('lite.emptyAccountsTitle') : t('accounts.emptyTitle')}
+            description={liteMode ? t('lite.emptyAccountsDesc') : (isAdmin ? t('accounts.emptyDescAdmin') : t('accounts.emptyDescViewer'))}
             className="flex flex-col items-center justify-center py-16 text-center"
           >
             {isAdmin && (
-              <Button className="mt-4 rounded-full" onClick={() => setAddOpen(true)}>
+              <Button
+                className="mt-4 rounded-full"
+                onClick={() => {
+                  setReloginTarget(null);
+                  setAddOpen(true);
+                }}
+              >
                 <Plus />
                 {t('accounts.addAccount')}
               </Button>
@@ -2055,10 +2485,23 @@ export default function AccountsPage() {
         ) : noAccountsInRealm ? (
           <EmptyState
             icon={Users}
-            title={t('accounts.emptyRealmTitle', {realm: realmName})}
-            description={t('accounts.emptyRealmDesc')}
+            title={liteMode ? t('lite.emptyAccountsTitle') : t('accounts.emptyRealmTitle', {realm: realmName})}
+            description={liteMode ? t('lite.emptyAccountsDesc') : t('accounts.emptyRealmDesc')}
             className="flex flex-col items-center justify-center py-16 text-center"
-          />
+          >
+            {liteMode && isAdmin && (
+              <Button
+                className="mt-4 rounded-full"
+                onClick={() => {
+                  setReloginTarget(null);
+                  setAddOpen(true);
+                }}
+              >
+                <Plus />
+                {t('accounts.addAccount')}
+              </Button>
+            )}
+          </EmptyState>
         ) : noMatch ? (
           <EmptyState
             icon={Search}
@@ -2114,8 +2557,16 @@ export default function AccountsPage() {
         </Link>
       </div>
 
-      <AddAccountDialog open={addOpen} onOpenChange={setAddOpen}
-                        onSuccess={handleLoginSuccess} upstreamId={groupId} />
+      <AddAccountDialog
+        open={addOpen}
+        onOpenChange={(v) => {
+          setAddOpen(v);
+          if (!v) setReloginTarget(null);
+        }}
+        onSuccess={handleLoginSuccess}
+        upstreamId={groupId}
+        target={reloginTarget}
+      />
       <ReloginQueueDialog
         open={queueOpen}
         onOpenChange={setQueueOpen}

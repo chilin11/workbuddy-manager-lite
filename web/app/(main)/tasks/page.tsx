@@ -29,6 +29,7 @@ import {SkeletonBar} from '@/components/common/states/SkeletonBar';
 import {TaskRunnerPanel} from '@/components/common/tasks/TaskRunnerPanel';
 import {useAuth} from '@/lib/auth-context';
 import {useRealm} from '@/lib/realm-context';
+import {useLiteMode} from '@/lib/lite-mode';
 import {Button} from '@/components/ui/button';
 import {Badge} from '@/components/ui/badge';
 import {
@@ -157,6 +158,7 @@ const EMPTY_KINDS: Record<string, string> = {};
 export default function TasksPage() {
   const {isAdmin} = useAuth();
   const {realm, label: realmName} = useRealm();
+  const {liteMode} = useLiteMode();
   const {t} = useI18n();
 
   /**
@@ -164,6 +166,7 @@ export default function TasksPage() {
    * `collectBusy` 只描述「立即采集」这一个按钮的在途状态，与取数无关。
    */
   const [checkinDays, setCheckinDays] = useState('7');
+  const [checkinOutcome, setCheckinOutcome] = useState<'all' | 'ok' | 'fail'>('all');
   const [taskFilter, setTaskFilter] = useState<string>('all');
   const [taskDays, setTaskDays] = useState('7');
   const [collectBusy, setCollectBusy] = useState(false);
@@ -234,6 +237,9 @@ export default function TasksPage() {
   /** 两块列表都限条数：历史只增不减，全量渲染会让页面随记录数无限变长
    *  （实测 500 条任务日志 = 19 屏、9000 个 DOM 节点）。 */
   const checkinLogs: CheckinLog[] = values.checkin?.items ?? EMPTY_CHECKIN_LOGS;
+  const shownCheckinLogs = liteMode && checkinOutcome !== 'all'
+    ? checkinLogs.filter((l) => (checkinOutcome === 'ok' ? l.success : !l.success))
+    : checkinLogs;
   const checkinTotal = values.checkin?.total ?? 0;
   /** 其中本端触发的条数（清空按钮据此显示） */
   const checkinLocalTotal = values.checkin?.local_total ?? values.checkin?.total ?? 0;
@@ -325,15 +331,15 @@ export default function TasksPage() {
   const header = (
     <>
       <PageHeader
-        title={t('tasks.title')}
-        description={t('tasks.description', {realm: realmName})}
+        title={liteMode ? t('lite.tasksTitle') : t('tasks.title')}
+        description={liteMode ? t('lite.tasksDesc', {realm: realmName}) : t('tasks.description', {realm: realmName})}
       />
       <PageSectionTabs />
     </>
   );
   // 成长任务一键执行（issue #19）。仅管理员：这些操作会对账号发起真实写请求，
-  // 后端也以 require_admin 兜底。国际版无成长中心体系，故不显示。
-  const runner = isAdmin && (realm ?? 'cn') === 'cn' ? <TaskRunnerPanel /> : null;
+  // 后端也以 require_admin 兜底。国际版与 Lite 模式不显示。
+  const runner = !liteMode && isAdmin && (realm ?? 'cn') === 'cn' ? <TaskRunnerPanel /> : null;
 
   // 计划任务（令牌刷新计划 + 每日任务）：到点自动跑的东西放「任务」这一页才对 ——
   // 它跟「这个账号是谁」无关，只跟「什么时候做什么」有关（用户反馈：原先挂在账号页）
@@ -366,7 +372,8 @@ export default function TasksPage() {
       {runner}
       {planCard}
 
-      {/* 移动端：三块整合成一张卡片，用分段切换，避免又长又碎 */}
+      {/* 移动端：三块整合成一张卡片，用分段切换，避免又长又碎（Lite 模式只保留签到记录，不显示分段栏） */}
+      {!liteMode && (
       <div className="flex gap-1 rounded-full bg-muted p-1 md:hidden">
         {([
           ['checkin', t('tasks.tabCheckin')],
@@ -388,14 +395,15 @@ export default function TasksPage() {
           </button>
         ))}
       </div>
+      )}
 
-      {/* 签到记录 + 上游原始日志 */}
+      {/* 签到记录 + 上游原始日志（Lite 模式只保留全宽签到记录） */}
       {/* 两块等高：右栏内容区 flex-1 撑满，避免卡片下方留大片空白 */}
-      <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <section className={liteMode ? 'grid grid-cols-1 gap-4' : 'grid grid-cols-1 gap-4 lg:grid-cols-2'}>
         <div
           className={
             'flex h-[calc(100dvh-200px)] min-h-[320px] flex-col overflow-hidden rounded-[20px] bg-muted ' +
-            (mobileTab === 'checkin' ? '' : 'hidden ') +
+            (liteMode || mobileTab === 'checkin' ? '' : 'hidden ') +
             'md:h-[470px] md:flex'
           }
         >
@@ -407,7 +415,19 @@ export default function TasksPage() {
                 {t('tasks.checkinSubtitle')}
               </span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {liteMode && (
+                <Select value={checkinOutcome} onValueChange={(v) => setCheckinOutcome(v as 'all' | 'ok' | 'fail')}>
+                  <SelectTrigger className="h-7 w-[96px] rounded-full text-[11px]" aria-label={t('tasks.colResult')}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all" className="text-xs">{t('common.all')}</SelectItem>
+                    <SelectItem value="ok" className="text-xs">{t('common.success')}</SelectItem>
+                    <SelectItem value="fail" className="text-xs">{t('common.failure')}</SelectItem>
+                  </SelectContent>
+                </Select>
+              )}
               <Select value={checkinDays} onValueChange={setCheckinDays}>
                 <SelectTrigger className="h-7 w-[116px] rounded-full text-[11px]" aria-label={t('tasks.checkinTitle')}><SelectValue /></SelectTrigger>
                 <SelectContent>
@@ -461,11 +481,11 @@ export default function TasksPage() {
               <LoadError message={t('tasks.checkinLoadFailed')} onRetry={reload} />
             </div>
           )}
-          {checkinLogs.length ? (
+          {shownCheckinLogs.length ? (
             <>
               {/* 手机端：卡片 */}
               <div className="space-y-1 px-3.5 pb-4 md:hidden">
-                {checkinLogs.map((l) => (
+                {shownCheckinLogs.map((l) => (
                   <div key={l.id} className="rounded-xl bg-background/60 px-3 py-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate text-xs font-medium">{l.nickname || l.uid || '—'}</span>
@@ -500,7 +520,7 @@ export default function TasksPage() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {checkinLogs.map((l) => (
+                    {shownCheckinLogs.map((l) => (
                       <TableRow key={l.id} className="border-b border-border/40">
                         <TableCell className="pl-4 text-xs tabular-nums text-muted-foreground">
                           {fmtDateTimeMarked(l.ts)}
@@ -543,6 +563,7 @@ export default function TasksPage() {
           />
         </div>
 
+        {!liteMode && (
         <div
           className={
             'flex h-[calc(100dvh-200px)] min-h-[320px] flex-col overflow-hidden rounded-[20px] bg-muted ' +
@@ -585,11 +606,13 @@ export default function TasksPage() {
             </div>
           )}
         </div>
+        )}
       </section>
 
       {/* 自动任务与积分记录：上游把结果打在容器日志里且重建即丢，
           这里展示后台采集器落库后的长期留痕，便于核对积分收益 */}
       {/* 固定高度：内层 flex-1 才受约束（没有高度时它只会跟着内容一起变长） */}
+      {!liteMode && (
       <section
         className={
           'flex h-[calc(100dvh-200px)] min-h-[320px] flex-col overflow-hidden rounded-[20px] bg-muted ' +
@@ -823,6 +846,7 @@ export default function TasksPage() {
           totalUnknown={tasksFailed && !taskLogs.length}
         />
       </section>
+      )}
     </div>
   );
 }

@@ -2601,9 +2601,11 @@ async def _refresh_one_token(filename: str, base_dir: Path) -> dict:
         'refresh_token': str(auth.get('refreshToken') or ''),
         'expires_at': int(auth.get('expiresAt') or 0),
         'domain': str(auth.get('domain') or raw.get('domain') or ''),
-        'realm': str(auth.get('realm') or raw.get('realm') or ''),
+        'realm': auth.get('realm') if auth.get('realm') is not None else raw.get('realm'),
         'uid': uid, 'enterprise_id': str(acct.get('enterpriseId') or ''),
-        '_risk_auth_dir': str(base_dir), '_risk_cached': True,
+        'device_token': str(raw.get('device_token') or ''),
+        'proxy': str(raw.get('proxy') or ''),
+        '_risk_auth_dir': str(base_dir),
     }
     ok, message, fields = await tencent.safe_refresh_token(filename, base_dir, payload)
     if not ok:

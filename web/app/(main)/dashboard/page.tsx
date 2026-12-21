@@ -32,6 +32,8 @@ import {
 } from '@/lib/display-prefs';
 import {accountApi, statsApi, upstreamApi, upstreamsApi} from '@/lib/api';
 import {useRealm} from '@/lib/realm-context';
+import {useLiteMode} from '@/lib/lite-mode';
+import {LiteDashboardView} from '@/components/common/dashboard/LiteDashboardView';
 import type {
   CreditsFlow,
   CreditsMeta,
@@ -206,6 +208,12 @@ async function loadGroupCredits(): Promise<CreditsResponse> {
 }
 
 export default function DashboardPage() {
+  const {liteMode} = useLiteMode();
+  if (liteMode) return <LiteDashboardView />;
+  return <FullDashboardPage />;
+}
+
+function FullDashboardPage() {
   const {realm, label: realmName} = useRealm();
   const t = useT();
 

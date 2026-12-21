@@ -24,6 +24,8 @@ import {
 } from 'lucide-react';
 import {useThemeUtils} from '@/hooks/use-theme-utils';
 import {useAuth} from '@/lib/auth-context';
+import {useLiteMode} from '@/lib/lite-mode';
+import {isLitePrimaryNav} from '@/lib/lite-config';
 import {accountApi, authApi, errText, systemApi} from '@/lib/api';
 import {useT} from '@/lib/i18n/provider';
 import {notify} from '@/lib/toast';
@@ -94,6 +96,7 @@ const SystemTheme = {
 export function ManagementBar() {
   const themeUtils = useThemeUtils();
   const {me, isAdmin, logout} = useAuth();
+  const {liteMode} = useLiteMode();
   const t = useT();
   const [mounted, setMounted] = useState(false);
   const [dockViewport, setDockViewport] = useState<DockViewport>('desktop');
@@ -305,7 +308,7 @@ export function ManagementBar() {
 
   // 每个浏览器会话检测一次新版本，有更新则弹出提醒（避免打扰不重复提示）
   useEffect(() => {
-    if (!mounted || typeof window === 'undefined') return;
+    if (!mounted || liteMode || typeof window === 'undefined') return;
     const KEY = 'workbuddy-manager:update-notified';
     if (window.sessionStorage.getItem(KEY) === '1') return;
     window.sessionStorage.setItem(KEY, '1');
@@ -322,7 +325,7 @@ export function ManagementBar() {
         /* 检测失败静默：不打扰用户（如服务器访问 GitHub 受限） */
       }
     })();
-  }, [mounted, t]);
+  }, [liteMode, mounted, t]);
 
   useEffect(() => {
     if (!mounted || typeof window === 'undefined') return;
@@ -903,6 +906,18 @@ export function ManagementBar() {
     },
   ];
 
+  // Lite 模式仅保留 4 个核心主路径（总览、账号与签到、API 密钥、日志）及动作项，
+  // 原 dockItems 完整保留以兼容非 Lite 模式与上游结构守卫测试。
+  const visibleDockItems = liteMode
+    ? dockItems
+        .filter((item) => !item.href || isLitePrimaryNav(item.href))
+        .map((item) =>
+          item.href === '/logs'
+            ? {...item, groupLabel: t('nav.groupGovernance')}
+            : item,
+        )
+    : dockItems;
+
   return (
     <>
       <div
@@ -984,7 +999,7 @@ export function ManagementBar() {
           </div>
         )}
         <FloatingDock
-          items={dockItems}
+          items={visibleDockItems}
           desktopClassName="bg-background/70 backdrop-blur-md border border-border/40 shadow-lg shadow-black/10 dark:shadow-white/5 h-16 pb-3 px-4 gap-2"
           mobileButtonClassName="bg-background/70 backdrop-blur-md border border-border/40 shadow-lg shadow-black/10 dark:shadow-white/5 h-12 w-12"
         />

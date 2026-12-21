@@ -11,6 +11,8 @@ import {
   DialogTitle,
 } from '@/components/animate-ui/radix/dialog';
 import {matchCommands, navCommands, type PaletteItem} from '@/lib/command-palette';
+import {isLiteAllowedPath} from '@/lib/lite-config';
+import {useLiteMode} from '@/lib/lite-mode';
 import {useT} from '@/lib/i18n/provider';
 import {cn} from '@/lib/utils';
 
@@ -50,6 +52,7 @@ import {cn} from '@/lib/utils';
  */
 export function CommandPalette() {
   const t = useT();
+  const {liteMode} = useLiteMode();
   const router = useRouter();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -63,7 +66,10 @@ export function CommandPalette() {
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
-  const items = useMemo(() => navCommands(t), [t]);
+  const items = useMemo(() => {
+    const all = navCommands(t);
+    return liteMode ? all.filter((item) => !item.href || isLiteAllowedPath(item.href, '')) : all;
+  }, [liteMode, t]);
   const results = useMemo(() => matchCommands(items, query), [items, query]);
 
   useEffect(() => {

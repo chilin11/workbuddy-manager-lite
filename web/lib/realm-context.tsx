@@ -4,6 +4,7 @@ import {createContext, useCallback, useContext, useEffect, useMemo, useState} fr
 
 import {t as translate} from './i18n';
 import {useI18n} from './i18n/provider';
+import {useLiteMode} from './lite-mode';
 
 /**
  * 版本（realm）切换。
@@ -16,11 +17,12 @@ import {useI18n} from './i18n/provider';
  *   - 请求日志与用量是全局记录，不按版本过滤（页面另有标注）
  *
  * 默认国内版：与上游「裸名默认 CN」的口径一致，也保证既有用户升级后
- * 看到的还是原来那套内容。
+ * 看到的还是原来那套内容。Lite 模式下默认跟随服务端 default_realm（global）。
  */
 export type Realm = 'cn' | 'global';
 
 const STORAGE_KEY = 'wb.realm';
+const LITE_STORAGE_KEY = 'wb.lite.realm';
 
 interface RealmCtx {
   realm: Realm;
@@ -32,27 +34,36 @@ interface RealmCtx {
 const Ctx = createContext<RealmCtx | null>(null);
 
 export function RealmProvider({children}: {children: React.ReactNode}) {
-  const [realm, setRealmState] = useState<Realm>('cn');
+  const {liteMode, defaultRealm} = useLiteMode();
+  const [realm, setRealmState] = useState<Realm>(liteMode ? defaultRealm : 'cn');
   const {t} = useI18n();
 
-  // 首屏后读 localStorage：直接读会让服务端渲染与客户端不一致
+  // 首屏后读 localStorage：直接读会让服务端渲染与客户端不一致。
+  // Lite 模式使用独立存储键，未手动设置时自动进入服务端推荐的 defaultRealm（global），
+  // 避免旧版浏览器缓存的 wb.realm=cn 把 Lite 用户困在国内版空页。
   useEffect(() => {
     try {
-      const saved = window.localStorage.getItem(STORAGE_KEY);
-      if (saved === 'global' || saved === 'cn') setRealmState(saved);
+      const key = liteMode ? LITE_STORAGE_KEY : STORAGE_KEY;
+      const saved = window.localStorage.getItem(key);
+      if (saved === 'global' || saved === 'cn') {
+        setRealmState(saved);
+      } else if (liteMode) {
+        setRealmState(defaultRealm);
+      }
     } catch {
       /* 隐私模式下 localStorage 可能抛错，忽略即可（用默认值） */
+      if (liteMode) setRealmState(defaultRealm);
     }
-  }, []);
+  }, [liteMode, defaultRealm]);
 
   const setRealm = useCallback((r: Realm) => {
     setRealmState(r);
     try {
-      window.localStorage.setItem(STORAGE_KEY, r);
+      window.localStorage.setItem(liteMode ? LITE_STORAGE_KEY : STORAGE_KEY, r);
     } catch {
       /* 同上：存不进就算了，不影响本次会话内的切换 */
     }
-  }, []);
+  }, [liteMode]);
 
   const value = useMemo<RealmCtx>(
     () => ({realm, setRealm, label: realm === 'global' ? t('realm.global') : t('realm.cn')}),

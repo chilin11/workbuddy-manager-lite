@@ -1584,7 +1584,8 @@ async def restart_container(container: str | None = None) -> tuple[bool, str]:
         missing = [str(path) for path in scripts if not path.is_file()]
         if missing:
             return False, f'未找到原生启停脚本：{"、".join(missing)}'
-        for script in scripts:
+        for raw_script in scripts:
+            script = raw_script.resolve()
             cmd = (
                 ('cmd.exe', '/d', '/c', str(script))
                 if os.name == 'nt'

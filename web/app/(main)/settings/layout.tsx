@@ -44,6 +44,16 @@ import {
   settingsTabHref,
   type SettingsTab,
 } from '@/lib/settings-tabs';
+import {isLiteSettingsTab} from '@/lib/lite-config';
+import {useLiteMode} from '@/lib/lite-mode';
+import {useThemeUtils} from '@/hooks/use-theme-utils';
+import {LanguageToggle} from '@/components/common/layout/LanguageToggle';
+import {RealmToggle} from '@/components/common/layout/RealmToggle';
+import {
+  ProxyAccessCard,
+  resolveGatewayState,
+} from '@/components/common/lite/ProxyAccessCard';
+import {keyApi} from '@/lib/api';
 import type {ModelInfo, ModelSource, UpstreamConfig, UserItem} from '@/lib/types';
 import {PageHeader} from '@/components/common/layout/PageHeader';
 import {SectionTabs, type SectionTabItem} from '@/components/common/layout/SectionTabs';
@@ -814,6 +824,8 @@ const TOP_LEVEL_KEYS = new Set(['reasoning_as_content']);
 export default function SettingsLayout({children}: {children: React.ReactNode}) {
   const {t, tp} = useI18n();
   const {isAdmin} = useAuth();
+  const {liteMode, healthStatus, recheckHealth} = useLiteMode();
+  const themeUtils = useThemeUtils();
   /**
    * 当前 Tab 只由**路径**决定（`/settings/<tab>`）。
    *
@@ -844,7 +856,9 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     changelog: {icon: <FileText className="h-3.5 w-3.5" />},
     about: {icon: <Info className="h-3.5 w-3.5" />},
   };
-  const tabItems: SectionTabItem[] = SETTINGS_TABS.map((name) => ({
+  const tabItems: SectionTabItem[] = (
+    liteMode ? SETTINGS_TABS.filter((name) => isLiteSettingsTab(name)) : SETTINGS_TABS
+  ).map((name) => ({
     href: settingsTabHref(name),
     label: t(SETTINGS_TAB_LABEL_KEYS[name]),
     icon: TAB_META[name].icon,
@@ -868,6 +882,23 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     modelMap: () => settingsApi.modelMap(),
     users: () => settingsApi.users(),
   }, []);
+
+  const liteGateway = useAsyncAll({
+    upstream: () => (liteMode ? upstreamApi.status() : Promise.resolve(null)),
+    keys: () => (liteMode ? keyApi.list() : Promise.resolve([])),
+  }, [liteMode]);
+
+  const liteActiveKeys = 'keys' in liteGateway.errors
+    ? null
+    : (liteGateway.values.keys ?? []).filter(
+        (k) => !k.packet_id && k.enabled && !(k.expires_at && k.expires_at * 1000 < Date.now()),
+      ).length;
+  const liteGatewayState = resolveGatewayState(
+    healthStatus,
+    liteGateway.values.upstream?.connected,
+    liteGateway.isInitialLoading,
+    'upstream' in liteGateway.errors,
+  );
 
   /** 配置：null = 还没取到（首屏加载中，或它自己失败了）。**不要**用假默认值兜底 */
   const cfg: UpstreamConfig | null = values.cfg ?? null;
@@ -1227,6 +1258,97 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
 
         {/* ═══ 上游配置 ═══ */}
         <TabsContent value="upstream" className="mt-3 space-y-3">
+          {liteMode ? (
+            <>
+              <ProxyAccessCard
+                gatewayState={liteGatewayState}
+                activeKeyCount={liteActiveKeys}
+                keysFailed={'keys' in liteGateway.errors}
+                listenAddress={
+                  cfg?.listen
+                    ? (cfg.listen.startsWith(':') ? `127.0.0.1${cfg.listen}` : cfg.listen)
+                    : undefined
+                }
+                onRetry={() => {
+                  void recheckHealth();
+                  void liteGateway.reload();
+                  void reload();
+                }}
+              />
+
+              {/* 自动签到时间入口 */}
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-[20px] bg-muted px-4 py-3">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex items-center gap-1.5 text-sm font-medium">
+                    <CalendarClock className="h-4 w-4 shrink-0 text-muted-foreground" />
+                    <span>{t('lite.autoCheckinTitle')}</span>
+                  </div>
+                  <div className="text-[11px] leading-4 text-muted-foreground">
+                    {t('lite.settingsAutoCheckinDesc')}
+                  </div>
+                </div>
+                <Button asChild size="sm" variant="outline" className="shrink-0 rounded-full">
+                  <Link href="/tasks">
+                    <CalendarClock className="h-3.5 w-3.5" />
+                    {t('lite.openAutoCheckin')}
+                  </Link>
+                </Button>
+              </div>
+
+              {/* 主题 / 语言 / 账号版本偏好 */}
+              <div className="rounded-[20px] bg-muted px-4 py-3.5 space-y-3">
+                <div>
+                  <div className="text-sm font-medium">{t('lite.settingsPrefsTitle')}</div>
+                  <div className="text-[11px] text-muted-foreground">{t('lite.settingsPrefsDesc')}</div>
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <div className="flex items-center justify-between gap-2 rounded-2xl bg-background/60 px-3 py-2">
+                    <span className="text-xs font-medium">{t('lite.prefTheme')}</span>
+                    <button
+                      type="button"
+                      onClick={themeUtils.toggle}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-border/60 bg-muted/60 px-2.5 py-1 text-[11px] font-medium transition-colors hover:bg-muted"
+                    >
+                      {themeUtils.getIcon('size-3.5 text-foreground/70')}
+                      <span>{themeUtils.getSystemTheme() === 'light' ? t('theme.light') : t('theme.dark')}</span>
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 rounded-2xl bg-background/60 px-3 py-2">
+                    <span className="text-xs font-medium">{t('lite.prefLanguage')}</span>
+                    <LanguageToggle />
+                  </div>
+                  <div className="flex items-center justify-between gap-2 rounded-2xl bg-background/60 px-3 py-2">
+                    <span className="text-xs font-medium">{t('lite.prefRealm')}</span>
+                    <RealmToggle />
+                  </div>
+                </div>
+              </div>
+
+              {/* 基础服务信息 */}
+              <div className="rounded-[20px] bg-muted px-4 py-3.5">
+                <div className="mb-2 text-sm font-medium">{t('settings.serviceInfo')}</div>
+                <div className="space-y-1.5 text-xs">
+                  {([
+                    ['listen', t('settings.infoListen'),
+                     cfg?.listen
+                       ? (cfg.listen.startsWith(':') ? `127.0.0.1${cfg.listen}` : cfg.listen)
+                       : '—'],
+                    ['apiKey', t('settings.infoApiKey'), cfg?.api_key_masked ? t('settings.infoApiKeySet') : '—'],
+                    ['authDir', t('settings.infoAuthDir'), cfg?.auth_dir || '—'],
+                  ] as [string, string, string][]).map(([id, k, v]) => (
+                    <div key={id} className="flex items-center justify-between gap-3">
+                      <span className="shrink-0 text-muted-foreground">{k}</span>
+                      <span className="min-w-0 flex-1 truncate text-right font-mono" title={v}>{v}</span>
+                      {id === 'authDir' && v !== '—' && (
+                        <CopyButton value={v} title={t('settings.copyAuthDir')} className="h-6 w-6" />
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
           {/* 账号保护预警。原先挂在仪表盘与账号页的**页头正上方**，两页都是
               「每天要看一眼」的页面，于是一条只在**真出事时**才有意义的提示，
               把最显眼的位置长期占着 —— 而且它列的是历史异常记录（签到 500、
@@ -1866,6 +1988,8 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
               </div>
             )}
           </div>
+            </>
+          )}
         </TabsContent>
 
         {/* ═══ 模型映射 ═══ */}

@@ -38,7 +38,6 @@ import httpx
 
 from .. import config, upstreamsvc
 from . import credits as creditsvc, realm as realmsvc, tencent, wb2api
-from .filelock import file_lock
 
 logger = logging.getLogger('workbuddy.grouppool')
 

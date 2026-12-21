@@ -18,6 +18,16 @@ import {LoadError} from '@/components/common/states/LoadError';
 import {SkeletonBar} from '@/components/common/states/SkeletonBar';
 import {useAuth} from '@/lib/auth-context';
 import {useRealm, type Realm} from '@/lib/realm-context';
+import {useLiteMode} from '@/lib/lite-mode';
+import {
+  buildAnthropicSnippet,
+  buildOpenAiSnippet,
+  ProxyAccessCard,
+  ProxyAddressSwitcher,
+  resolveGatewayState,
+} from '@/components/common/lite/ProxyAccessCard';
+import {useProxyAddress} from '@/lib/use-lite-network';
+import {upstreamApi} from '@/lib/api';
 import {Button} from '@/components/ui/button';
 import {CopyButton} from '@/components/ui/copy-button';
 import {RichText} from '@/lib/i18n/rich-text';
@@ -113,6 +123,8 @@ export default function KeysPage() {
   const t = useT();
   const {isAdmin} = useAuth();
   const {realm} = useRealm();
+  const {liteMode, healthStatus, recheckHealth} = useLiteMode();
+  const issuedProxy = useProxyAddress(liteMode);
   /**
    * 密钥列表 + 上游列表。**两份数据放同一个 hook，不拆。**
    *
@@ -126,6 +138,10 @@ export default function KeysPage() {
     keys: () => keyApi.list(),
     upstreams: () => upstreamsApi.list(),
   }, []);
+
+  const upstreamState = useAsyncAll({
+    upstream: () => (liteMode ? upstreamApi.status() : Promise.resolve(null)),
+  }, [liteMode]);
 
   const keys: ApiKey[] = values.keys ?? EMPTY_KEYS;
   const upstreams: UpstreamEndpoint[] = values.upstreams?.items ?? EMPTY_UPSTREAMS;
@@ -240,8 +256,8 @@ export default function KeysPage() {
 
   function openCreate() {
     setEditing(null);
-    // 新建时默认跟随当前所在版本：在哪个版本的界面里建，就是哪个版本的密钥
-    setForm({...emptyForm, realm});
+    // 新建时默认跟随当前所在版本；Lite 模式固定归属国际版
+    setForm({...emptyForm, realm: liteMode ? 'global' : realm});
     setUnknownModels(null);
     setFormOpen(true);
   }
@@ -280,29 +296,41 @@ export default function KeysPage() {
     setBusy(true);
     try {
       const days = Number(form.expiresDays) || 0;
-      const payload: Record<string, unknown> = {
-        name: form.name.trim(),
-        max_ips: Number(form.maxIps) || 0,
-        ip_allowlist: toLines(form.ipAllowlist),
-        models: toLines(form.models),
-        quota: Number(form.quota) || 0,
-        quota_credit: Number(form.quotaCredit) || 0,
-        daily_quota: Math.max(0, Math.floor(Number(form.dailyQuota) || 0)),
-        // '' 是有意义的取值（不限制版本），必须照传——后端以它区分
-        // 「存量密钥，两版都能调」与「限定了某一版」
-        //
-        // 新建时默认**以当前所在版本为准**（而不是 openCreate 时的快照）：
-        // 弹窗开着的时候用户可能切了版本，若沿用快照，创建出来的密钥版本
-        // 会与界面上显示的不一致——那种错是静默的，只有调用时才暴露。
-        // 例外是用户在新建弹窗里显式打开了「不限制」（form.realm === ''，
-        // issue #191）：那是明确的意图，不能被页面版本覆盖掉。
-        realm: editing || form.realm === '' ? form.realm : realm,
-        // 绑定上游（多上游 / 分组隔离）：null = 默认上游，照传——
-        // 后端以它区分「显式改回默认上游」与「本次没提交该字段」（PATCH 语义）。
-        upstream_id: form.upstream_id,
-      };
+      const payload: Record<string, unknown> = liteMode
+        ? {
+            name: form.name.trim(),
+            max_ips: 0,
+            ip_allowlist: [],
+            models: [],
+            quota: 0,
+            quota_credit: 0,
+            daily_quota: 0,
+            realm: editing ? (form.realm || 'global') : 'global',
+            upstream_id: null,
+          }
+        : {
+            name: form.name.trim(),
+            max_ips: Number(form.maxIps) || 0,
+            ip_allowlist: toLines(form.ipAllowlist),
+            models: toLines(form.models),
+            quota: Number(form.quota) || 0,
+            quota_credit: Number(form.quotaCredit) || 0,
+            daily_quota: Math.max(0, Math.floor(Number(form.dailyQuota) || 0)),
+            // '' 是有意义的取值（不限制版本），必须照传——后端以它区分
+            // 「存量密钥，两版都能调」与「限定了某一版」
+            //
+            // 新建时默认**以当前所在版本为准**（而不是 openCreate 时的快照）：
+            // 弹窗开着的时候用户可能切了版本，若沿用快照，创建出来的密钥版本
+            // 会与界面上显示的不一致——那种错是静默的，只有调用时才暴露。
+            // 例外是用户在新建弹窗里显式打开了「不限制」（form.realm === ''，
+            // issue #191）：那是明确的意图，不能被页面版本覆盖掉。
+            realm: editing || form.realm === '' ? form.realm : realm,
+            // 绑定上游（多上游 / 分组隔离）：null = 默认上游，照传——
+            // 后端以它区分「显式改回默认上游」与「本次没提交该字段」（PATCH 语义）。
+            upstream_id: form.upstream_id,
+          };
       // 只在新建设置：编辑不提交该字段（后端也没有对应 PATCH 语义）
-      if (!editing && form.customToken.trim()) {
+      if (!liteMode && !editing && form.customToken.trim()) {
         payload.custom_token = form.customToken.trim();
       }
 
@@ -557,7 +585,16 @@ export default function KeysPage() {
   // （那要多写一层依赖数组，还更容易漏依赖）。
   const normalKeys = keys.filter((k) => !k.packet_id);
   const packetKeys = keys.filter((k) => k.packet_id);
-  const shownKeys = tab === 'packet' ? packetKeys : normalKeys;
+  const shownKeys = liteMode ? normalKeys : (tab === 'packet' ? packetKeys : normalKeys);
+  const activeKeyCount = keysFailed
+    ? null
+    : normalKeys.filter((k) => k.enabled && !(k.expires_at && k.expires_at * 1000 < Date.now())).length;
+  const gatewayState = resolveGatewayState(
+    healthStatus,
+    upstreamState.values.upstream?.connected,
+    upstreamState.isInitialLoading,
+    'upstream' in upstreamState.errors,
+  );
 
   const header = (
     <>
@@ -608,11 +645,17 @@ export default function KeysPage() {
           是对的，只是可能不是最新的。 */}
       {/* 上游清单没取到：新建密钥的「绑定上游」只剩默认项，静默建出来会绑错池。
           单独说清（比笼统的「部分失败」更能指导下一步）。 */}
-      {'upstreams' in errors && (
+      {!liteMode && 'upstreams' in errors && (
         <LoadError message={t('keys.upstreamsFailed')} onRetry={reload} />
       )}
       {partialFailed && (
         <LoadError message={t('state.partialFailed')} onRetry={reload} />
+      )}
+
+      {liteMode && (
+        <div className="rounded-[20px] border border-border/60 bg-muted/60 px-4 py-3 text-xs text-muted-foreground">
+          {t('lite.keysNotice')}
+        </div>
       )}
 
       {/* 分组：红包一次生成一批、额度零碎，与手工建的混在一起很难看。
@@ -621,6 +664,7 @@ export default function KeysPage() {
           「普通密钥 · 0」，那是和「暂无 API 密钥」同一句谎话的另一半（任务记录页
           的「共 0 条」是同一处，PR #97 才补上）。判据同样用 `keysFailed`
           ——「这一份失败没」，上游列表挂掉时这两个 0 是如实的。 */}
+      {!liteMode && (
       <Tabs value={tab} onValueChange={(v) => setTab(v as 'normal' | 'packet')}>
         <TabsList className="rounded-full">
           <TabsTrigger value="normal" className="rounded-full">
@@ -633,6 +677,7 @@ export default function KeysPage() {
           </TabsTrigger>
         </TabsList>
       </Tabs>
+      )}
 
       <section className="overflow-hidden rounded-[20px] bg-muted">
         <Table>
@@ -642,10 +687,11 @@ export default function KeysPage() {
               <TableHead className="text-[11px] text-muted-foreground">{t('keys.colPrefix')}</TableHead>
               <TableHead className="text-[11px] text-muted-foreground">{t('accounts.colStatus')}</TableHead>
               {/* 版本列紧跟状态：它和状态一样是「这把密钥的属性」，位置与账号页的列序一致 */}
-              <TableHead className="text-[11px] text-muted-foreground">{t('keys.realm')}</TableHead>
+              {!liteMode && <TableHead className="text-[11px] text-muted-foreground">{t('keys.realm')}</TableHead>}
+              {liteMode && <TableHead className="text-[11px] text-muted-foreground">{t('lite.colCreatedAt')}</TableHead>}
               <TableHead className="text-[11px] text-muted-foreground">{t('keys.expiry')}</TableHead>
-              <TableHead className="text-[11px] text-muted-foreground">{t('keys.colIpModels')}</TableHead>
-              <TableHead className="text-[11px] text-muted-foreground">{t('keys.colUsedTokens')}</TableHead>
+              {!liteMode && <TableHead className="text-[11px] text-muted-foreground">{t('keys.colIpModels')}</TableHead>}
+              {!liteMode && <TableHead className="text-[11px] text-muted-foreground">{t('keys.colUsedTokens')}</TableHead>}
               <TableHead className="text-[11px] text-muted-foreground">{t('keys.colLastUsed')}</TableHead>
               {isAdmin && <TableHead className="pr-4 text-right text-[11px] text-muted-foreground">{t('accounts.colActions')}</TableHead>}
             </TableRow>
@@ -665,7 +711,7 @@ export default function KeysPage() {
                     <div>{k.name}</div>
                     {/* 只标「绑定了上游」的行：默认上游是绝大多数，每行都标等于没标，
                         有值才说明这把钥匙走的是另一个账号池（见 server/upstreamsvc.py） */}
-                    {k.upstream_id ? (
+                    {!liteMode && k.upstream_id ? (
                       <div className="mt-0.5">
                         <Badge variant="secondary" className="rounded-full text-[10px]">
                           {t('keys.upstreamTag', {name: upstreamName(k.upstream_id)})}
@@ -688,6 +734,7 @@ export default function KeysPage() {
                   {/* 版本必须排在有效期**前面**，与表头一致（issue #68：这两列的
                       单元格与表头顺序反了，界面上「版本」列显示的是有效期、「有效期」
                       列显示的是版本 —— 用户看到的就是这个错位）。 */}
+                  {!liteMode && (
                   <TableCell>
                     {k.realm === 'global' ? (
                       <Badge variant="secondary" className="rounded-full text-[10px]">{t('realm.global')}</Badge>
@@ -704,15 +751,24 @@ export default function KeysPage() {
                       </span>
                     )}
                   </TableCell>
+                  )}
+                  {liteMode && (
+                    <TableCell className="text-xs tabular-nums text-muted-foreground">
+                      {k.created_at ? fmtDateTime(k.created_at) : '—'}
+                    </TableCell>
+                  )}
                   <TableCell className="text-xs text-muted-foreground">
                     {k.expires_at ? fmtDateTime(k.expires_at) : t('keys.neverExpires')}
                   </TableCell>
+                  {!liteMode && (
                   <TableCell className="text-xs text-muted-foreground">
                     {k.max_ips ? t('keys.ipLimit', {n: k.max_ips}) : t('keys.ipUnlimited')} /{' '}
                     {k.models?.length
                       ? t('keys.modelsCount', {count: k.models.length, n: k.models.length})
                       : t('keys.modelsAll')}
                   </TableCell>
+                  )}
+                  {!liteMode && (
                   <TableCell className="text-xs tabular-nums">
                     {(() => {
                       const ratio = k.quota ? k.used_tokens / k.quota : 0;
@@ -769,6 +825,7 @@ export default function KeysPage() {
                       );
                     })()}
                   </TableCell>
+                  )}
                   <TableCell className="text-xs text-muted-foreground">
                     {k.last_used_at ? (
                       fmtDateTime(k.last_used_at)
@@ -808,6 +865,7 @@ export default function KeysPage() {
                         >
                           {k.enabled ? <Ban className="h-3.5 w-3.5" /> : <CircleCheck className="h-3.5 w-3.5" />}
                         </Button>
+                        {!liteMode && (
                         <ConfirmDialog
                           title={t('keys.resetUsageTitle')}
                           description={t('keys.resetUsageDesc', {name: k.name})}
@@ -822,6 +880,7 @@ export default function KeysPage() {
                             </Button>
                           }
                         />
+                        )}
                         {/* 与账号页删除弹窗同一处理：密钥名可能很长，放 18px 标题里一折行就挤乱，
                             改放说明里，标题固定一行。窄屏用 min() 保住两侧 1rem 留白。 */}
                         <ConfirmDialog
@@ -856,19 +915,33 @@ export default function KeysPage() {
         {!shownKeys.length && !keysFailed && (
           <EmptyState
             icon={KeyRound}
-            title={t('keys.emptyTitle')}
-            description={t('keys.emptyDesc')}
+            title={liteMode ? t('lite.emptyKeysTitle') : t('keys.emptyTitle')}
+            description={liteMode ? t('lite.emptyKeysDesc') : t('keys.emptyDesc')}
             className="flex flex-col items-center justify-center py-16 text-center"
           >
             {isAdmin && (
               <Button className="mt-4 rounded-full" onClick={openCreate}>
                 <Plus />
-                {t('keys.newKey')}
+                {liteMode ? t('lite.createApiKey') : t('keys.newKey')}
               </Button>
             )}
           </EmptyState>
         )}
       </section>
+
+      {liteMode && (
+        <ProxyAccessCard
+          gatewayState={gatewayState}
+          activeKeyCount={activeKeyCount}
+          keysFailed={keysFailed}
+          hideKeysLink
+          onRetry={() => {
+            void recheckHealth();
+            void reload();
+            void upstreamState.reload();
+          }}
+        />
+      )}
 
       {/* 新建 / 编辑 */}
       <Dialog open={formOpen} onOpenChange={setFormOpen}>
@@ -930,6 +1003,15 @@ export default function KeysPage() {
                   </div>
                 </div>
               )}
+              {liteMode ? (
+                <div className="flex items-center gap-2 rounded-lg bg-muted px-3 py-2 text-[11px] text-muted-foreground">
+                  <Badge variant="secondary" className="rounded-full text-[10px] text-blue-600 dark:text-blue-400">
+                    {t('realm.global')}
+                  </Badge>
+                  <span>{t('lite.keyFixedGlobalHint')}</span>
+                </div>
+              ) : (
+                <>
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
                   <Label className="text-[11px] text-muted-foreground">{t('keys.maxIps')}</Label>
@@ -1157,6 +1239,8 @@ export default function KeysPage() {
                   <RichText text={t('keys.modelPrefixNote')} />
                 </p>
               </div>
+                </>
+              )}
             </div>
           </DialogBody>
           <DialogFooter>
@@ -1200,12 +1284,43 @@ export default function KeysPage() {
               </div>
               <div className="flex items-center gap-2">
                 <span className="text-[11px] text-muted-foreground">Base URL</span>
-                <code className="min-w-0 flex-1 break-all font-mono text-[11px]">{baseUrl}/v1</code>
-                <CopyButton value={`${baseUrl}/v1`} title={t('keys.copyBaseUrl')} />
+                <code className="min-w-0 flex-1 break-all font-mono text-[11px]">
+                  {liteMode ? issuedProxy.activeBaseUrl : baseUrl}/v1
+                </code>
+                <CopyButton
+                  value={`${liteMode ? issuedProxy.activeBaseUrl : baseUrl}/v1`}
+                  title={t('keys.copyBaseUrl')}
+                />
               </div>
 
-            {/* 导出为客户端配置片段（cc-switch / ZCode）。
-                只在**这一刻**可行：面板只存哈希，关掉弹窗后谁也拿不回明文。 */}
+            {liteMode ? (
+              <div className="space-y-2.5 rounded-2xl border p-3">
+                <ProxyAddressSwitcher address={issuedProxy} compact />
+                <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                  {t('lite.keyOnceWarning')}
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <CopyButton
+                    value={buildOpenAiSnippet(issuedProxy.activeBaseUrl || baseUrl || 'http://127.0.0.1:7864', issued || '')}
+                    variant="outline"
+                    size="sm"
+                    showLabel
+                    label={t('lite.copyOpenAiConfig')}
+                    className="rounded-full text-xs"
+                  />
+                  <CopyButton
+                    value={buildAnthropicSnippet(issuedProxy.activeBaseUrl || baseUrl || 'http://127.0.0.1:7864', issued || '')}
+                    variant="outline"
+                    size="sm"
+                    showLabel
+                    label={t('lite.copyAnthropicConfig')}
+                    className="rounded-full text-xs"
+                  />
+                </div>
+              </div>
+            ) : (
+            /* 导出为客户端配置片段（cc-switch / ZCode）。
+                只在**这一刻**可行：面板只存哈希，关掉弹窗后谁也拿不回明文。 */
             <div className="space-y-2 rounded-2xl border p-3">
               {/* flex-wrap：窄宽度下让"导出"按钮掉到下一行，而不是把 select 挤扁 */}
               <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
@@ -1331,6 +1446,7 @@ export default function KeysPage() {
                 ) : null}
               </div>
             </div>
+            )}
             </div>
           </DialogBody>
           <DialogFooter>
