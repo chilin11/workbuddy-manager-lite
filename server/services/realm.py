@@ -375,6 +375,8 @@ def headers(realm: Realm, token: str | None = None,
     }
     if token:
         h['Authorization'] = f'Bearer {token}'
+    if uid and not config.WB_LITE_MODE:
+        h.update(device_fingerprint_headers(uid))
     return h
 
 
