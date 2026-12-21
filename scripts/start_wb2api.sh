@@ -33,6 +33,20 @@ doc = {
     'auth_dir': auth_dir,
     'state_file': log_dir + '/state.json',
     'global': {'enabled': True},
+    'upstream': {
+        'device_headers': 'off',
+        'http2': False,
+        'tls_mimic': True,
+        'chat_profile': 'dsh5125',
+    },
+    'features': {
+        'account_scoped_sessions': True,
+        'restriction_breaker_sec': 1800,
+    },
+    'pool': {
+        'large_request_bytes': 2097152,
+        'large_request_budget': 6,
+    },
     'schedule': {'checkin_enabled': True, 'checkin_hours': [9, 21],
                  'activity_enabled': True, 'keepalive_enabled': True},
 }

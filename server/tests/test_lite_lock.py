@@ -122,3 +122,16 @@ def test_safe_refresh_token_preserves_device_token_proxy_and_adopts_disk(tmp_pat
         }))
     assert ok2 is True
     assert fields2['refresh_token'] == 'rt2'
+
+
+def test_checkin_headers_omit_fake_device_headers_in_lite_mode(monkeypatch):
+    from server.services import realm
+    monkeypatch.setattr(config, 'WB_LITE_MODE', True)
+    headers = realm.checkin_headers('global', {
+        'access_token': 'at',
+        'uid': 'u-global-1',
+        'domain': 'www.workbuddy.ai',
+    })
+    assert 'X-Machine-ID' not in headers
+    assert 'X-Session-ID' not in headers
+    assert 'X-Device-Token' not in headers

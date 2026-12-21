@@ -375,7 +375,6 @@ def headers(realm: Realm, token: str | None = None,
     }
     if token:
         h['Authorization'] = f'Bearer {token}'
-    h.update(device_fingerprint_headers(uid))
     return h
 
 
@@ -469,14 +468,6 @@ def billing_headers(realm: Realm, auth: dict | None = None) -> dict:
     uid = str(auth.get('uid') or '')
     if uid:
         h['X-User-Id'] = uid
-    # 账号级设备指纹头（X-Machine-ID / X-Session-ID）。
-    #
-    # 注意这里与上游现状**有意的差异**：上游 BillingHeaders 的注释写着「billing
-    # 域另行注入」，但代码里并没有真的调用 injectAccountStableHeaders —— 也就是
-    # 上游自己的 billing 域（签到/积分/trial）实际上没带这两个头（注释与实现不符）。
-    # 我们按**注释声称的意图**实现（全路径覆盖）：billing 正是我们直连的那批端点，
-    # 少发这两个头等于把「不像官方客户端」的形态留在最敏感的路上。
-    h.update(device_fingerprint_headers(uid))
     ent = str(auth.get('enterprise_id') or '')
     if ent:
         h['X-Enterprise-Id'] = ent
@@ -487,6 +478,8 @@ def billing_headers(realm: Realm, auth: dict | None = None) -> dict:
     dt = device_token_for(auth)
     if dt:
         h['X-Device-Token'] = dt
+    if uid and not config.WB_LITE_MODE:
+        h.update(device_fingerprint_headers(uid))
     return h
 
 
@@ -572,9 +565,8 @@ def checkin_headers(realm: Realm, auth: dict | str | None = None) -> dict:
     dt = device_token_for(auth)
     if dt:
         h['X-Device-Token'] = dt
-    else:
-        # 没有真实设备凭据时不能空着：复用按 uid 稳定派生的虚拟设备指纹，
-        # 与 billing_headers / 上游 CommonHeaders 的 chat 路径保持同源。
+    elif uid and not config.WB_LITE_MODE:
+        # 仅在非 Lite 模式保留上游既有回退；Lite 模式下不发送官方从未发过的假设备头。
         h.update(device_fingerprint_headers(uid))
     return h
 

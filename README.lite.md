@@ -2,6 +2,13 @@
 
 这是基于 `v2.12.8`、集成 PR #541 的轻 Fork：保留 OAuth、国际版每日签到、API Key、OpenAI/Responses/Anthropic 反代和基础日志；`WB_LITE_MODE=true` 时关闭独立 renew 强刷及外围后台任务。
 
+## DSH / 国际版出站加固
+
+默认自举配置包含：
+- **真实客户端头与传输层**：`device_headers: "off"`、`http2: false`、`tls_mimic: true`（uTLS 无 ALPN 纯 HTTP/1.1，严格校验证书）、`chat_profile: "dsh5125"`（国际版 5.12.5 / 国内版 5.13.1 CLI 头 + OpenAI Node SDK `x-stainless-*`，移除 Chat 网页来源与伪设备头；macOS 不加载会死锁的 `turing_sdk.node`）。
+- **DSH `11128` 清洗与阶梯自愈**：语义清洗 DSH 身份句、Web GUI 句与 `@` 文件引用整段（覆盖 `system`/`assistant`/工具参数与描述，不用零宽字符），自动在 `tool -> user` 间插入过渡消息防 `11153`，命中 `11128` 同号自动降级 `MoveSystemToUser` 并按 `system` 哈希记入有界 LRU。
+- **多账号轮转 + 自动新会话隔离 + `11140` 防连坐**：`account_scoped_sessions: true` 按账号 UID 派生独立 `X-Conversation-ID`（换号重试自动生成新 `X-Conversation-Request-ID`，避免跨号关联）；配合 `large_request_budget: 6` 平滑多账号轮转；账号级 `11140` 就地停手不换号，15 分钟内 `>=2` 个不同账号触发 `11140` 自动触发全池熔断 30 分钟；`14003`/`14024` 仅短冷单模型 2 分钟，`6020–6022` 排队不罚账号。
+
 ## 启动
 
 ```sh
