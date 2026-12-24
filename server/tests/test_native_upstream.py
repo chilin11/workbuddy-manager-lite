@@ -24,7 +24,7 @@ class _Process:
 class NativeUpstreamRuntimeTest(unittest.IsolatedAsyncioTestCase):
     async def test_restart_uses_native_stop_and_start_scripts(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             start = root / 'start-workbuddy2api.cmd'
             stop = root / 'stop-workbuddy2api.cmd'
             start.touch()
@@ -32,6 +32,7 @@ class NativeUpstreamRuntimeTest(unittest.IsolatedAsyncioTestCase):
             calls: list[tuple] = []
 
             async def fake_exec(*args, **kwargs):
+                self.assertEqual(kwargs['cwd'], str(config.ROOT))
                 calls.append(args)
                 return _Process()
 

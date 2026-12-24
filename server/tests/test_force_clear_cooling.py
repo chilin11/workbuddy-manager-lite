@@ -18,6 +18,8 @@ class ForceClearCooling(unittest.TestCase):
         root = pathlib.Path(self._tmp.name)
         self._old_config = config.UPSTREAM_CONFIG
         self._old_dir = config.UPSTREAM_DIR
+        self.addCleanup(setattr, config, 'ROOT', config.ROOT)
+        config.ROOT = root
         config.UPSTREAM_DIR = root
         config.UPSTREAM_CONFIG = root / 'config.json'
         config.UPSTREAM_CONFIG.write_text(
@@ -143,6 +145,8 @@ class AtomicStateWriteTest(unittest.TestCase):
         root = pathlib.Path(self._tmp.name)
         self._old_config = config.UPSTREAM_CONFIG
         self._old_dir = config.UPSTREAM_DIR
+        self.addCleanup(setattr, config, 'ROOT', config.ROOT)
+        config.ROOT = root
         config.UPSTREAM_DIR = root
         config.UPSTREAM_CONFIG = root / 'config.json'
         config.UPSTREAM_CONFIG.write_text(

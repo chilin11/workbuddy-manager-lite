@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$ROOT"
 if [ -f "$ROOT/.env.lite" ]; then set -a; . "$ROOT/.env.lite"; set +a; fi
 DATADIR="${WB_DATA_DIR:-$ROOT/data}"
 PIDFILE="$DATADIR/wb2api.pid"

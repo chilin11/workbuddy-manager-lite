@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -136,8 +137,10 @@ def realm_of(auth: dict | None) -> Realm:
     return resolve_realm(auth.get('realm'), auth.get('domain'))
 
 
-def client_version() -> str:
+def client_version(realm: Realm = CN) -> str:
     """出站 UA 的客户端版本段（上游 config upstream.client_version，空则内置默认）。"""
+    if config.WB_LITE_MODE:
+        return GLOBAL_CHECKIN_CLIENT_VERSION if realm == GLOBAL else '5.13.1'
     try:
         raw = json.loads(config.UPSTREAM_CONFIG.read_text(encoding='utf-8'))
         up = raw.get('upstream') if isinstance(raw, dict) else None
@@ -183,7 +186,7 @@ def _ua(realm: Realm) -> str:
     - 默认（desktop）：单段 `WorkBuddy/<ver>`，国际版平台段为 `WorkBuddy AI`；
     - `ua_style=cli`：`WorkBuddy/<ver> <platform>/<ver> CLI/<cli>`。
     """
-    ver = client_version()
+    ver = client_version(realm)
     platform = 'WorkBuddy AI' if realm == GLOBAL else 'WorkBuddy'
     if ua_style() == 'cli':
         return f'WorkBuddy/{ver} {platform}/{ver} CLI/{cli_version()}'
@@ -197,12 +200,12 @@ def cli_ua(realm: Realm) -> str:
     12403 拒），而 issue #497 把默认 UA 改成桌面单段后，模型目录会静默丢模型。
     这里固定返回 CLI 形态，与 `upstream.ua_style` 无关。
     """
-    ver = client_version()
+    ver = client_version(realm)
     platform = 'WorkBuddy AI' if realm == GLOBAL else 'WorkBuddy'
     return f'WorkBuddy/{ver} {platform}/{ver} CLI/{cli_version()}'
 
 
-def billing_ua() -> str:
+def billing_ua(realm: Realm = CN) -> str:
     """billing 域出站 UA：**单段** `WorkBuddy/<ver>`（不带 CLI 段）。
 
     镜像上游 billingUA：官方客户端在 banner/签到这类白名单接口显式覆写 UA
@@ -214,7 +217,7 @@ def billing_ua() -> str:
     """
     if attribution_client_name() == 'SaaS':
         return ''
-    return f'WorkBuddy/{client_version()}'
+    return f'WorkBuddy/{client_version(realm)}'
 
 
 def attribution_client_name() -> str:
@@ -230,7 +233,7 @@ def attribution_client_name() -> str:
     return name or 'WorkBuddy'
 
 
-def attribution_headers() -> dict:
+def attribution_headers(realm: Realm = CN) -> dict:
     """chat 路径的用量归属头（镜像上游 injectAttribution）。
 
     默认（含未配置）伪造官方 WorkBuddy 桌面端头组，与官方 banner 白名单
@@ -243,7 +246,7 @@ def attribution_headers() -> dict:
         'X-Agent-Purpose': 'conversation',
         'X-IDE-Name': name,
         'X-IDE-Type': name,
-        'X-IDE-Version': client_version(),
+        'X-IDE-Version': client_version(realm),
         'X-Product': name,
     }
 
@@ -362,17 +365,20 @@ def headers(realm: Realm, token: str | None = None,
       3. 多带这两个头不会让请求变坏：上游网关自己也在发同样的组合。
     即：以「官方客户端行为」为参照，而不是以「上游某个工具的现状」为参照。
     """
-    origin = origin_of(realm)
     h = {
         'Content-Type': 'application/json',
         'Accept': 'application/json',
-        'Accept-Language': accept_language(realm),
-        'X-Requested-With': 'XMLHttpRequest',
         'X-CodeBuddy-Request': '1',
         'User-Agent': _ua(realm),
-        'Origin': origin,
-        'Referer': f'{origin}/',
     }
+    if not config.WB_LITE_MODE:
+        origin = origin_of(realm)
+        h.update({
+            'Accept-Language': accept_language(realm),
+            'X-Requested-With': 'XMLHttpRequest',
+            'Origin': origin,
+            'Referer': f'{origin}/',
+        })
     if token:
         h['Authorization'] = f'Bearer {token}'
     if uid and not config.WB_LITE_MODE:
@@ -462,7 +468,7 @@ def billing_headers(realm: Realm, auth: dict | None = None) -> dict:
     h = headers(realm, token or None)
     # billing 域 UA：覆写为单段 WorkBuddy/<ver>；显式 client_name="SaaS" 时
     # **移除**该头（还原旧行为——上游此时不设 UA，交给 HTTP 客户端默认值）
-    _bua = billing_ua()
+    _bua = billing_ua(realm)
     if _bua:
         h['User-Agent'] = _bua
     else:
@@ -485,6 +491,15 @@ def billing_headers(realm: Realm, auth: dict | None = None) -> dict:
     return h
 
 
+def _checkin_platform() -> tuple[str, str]:
+    if config.WB_LITE_MODE:
+        if sys.platform == 'darwin':
+            return 'macos', 'Macintosh; Intel Mac OS X 10_15_7'
+        if sys.platform.startswith('linux'):
+            return 'linux', 'X11; Linux x86_64'
+    return 'windows', 'Windows NT 10.0; Win64; x64'
+
+
 def checkin_ua(realm: Realm) -> str:
     """签到接口的 User-Agent。
 
@@ -500,10 +515,10 @@ def checkin_ua(realm: Realm) -> str:
     if attribution_client_name() == 'SaaS':
         return ''
     if realm != GLOBAL:
-        return billing_ua()
+        return billing_ua(realm)
     ver = GLOBAL_CHECKIN_CLIENT_VERSION
     return (
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+        f'Mozilla/5.0 ({_checkin_platform()[1]}) AppleWebKit/537.36 '
         '(KHTML, like Gecko) '
         f'WorkBuddyAI/{ver} workbuddy-ai/{ver} '
         f'Chrome/{GLOBAL_CHECKIN_CHROME_VERSION} '
@@ -545,7 +560,7 @@ def checkin_headers(realm: Realm, auth: dict | str | None = None) -> dict:
         'Content-Type': 'application/json',
         'X-Request-ID': uuid.uuid4().hex,
         'X-Client-Version': ver,
-        'X-Client-Platform': 'windows',
+        'X-Client-Platform': _checkin_platform()[0],
         'X-Client-Product': 'workbuddy-ai',
     }
     ua = checkin_ua(GLOBAL)

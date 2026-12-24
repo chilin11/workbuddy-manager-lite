@@ -135,3 +135,27 @@ def test_checkin_headers_omit_fake_device_headers_in_lite_mode(monkeypatch):
     assert 'X-Machine-ID' not in headers
     assert 'X-Session-ID' not in headers
     assert 'X-Device-Token' not in headers
+
+
+def test_release_does_not_suspend(tmp_path):
+    async def run():
+        async with async_file_lock(tmp_path / 'auths' / 'workbuddy-test.json'):
+            pass
+
+    with mock.patch.object(asyncio, 'to_thread', wraps=asyncio.to_thread) as worker:
+        asyncio.run(run())
+    assert worker.await_count == 1
+
+
+def test_rotation_write_failure_is_reported_without_leaking_secrets(tmp_path, monkeypatch, caplog):
+    name = 'workbuddy-test.json'
+    fields = {'refresh_token': 'synthetic-rotated-value'}
+    monkeypatch.setattr(tencent, 'refresh_token', mock.AsyncMock(return_value=(True, 'ok', fields)))
+    monkeypatch.setattr(tencent, 'update_auth_tokens', mock.Mock(side_effect=OSError(fields['refresh_token'])))
+    auth_dir = tmp_path / 'auths'
+    auth_dir.mkdir()
+    (auth_dir / name).write_text(json.dumps({'auth': {'refreshToken': 'old'}}))
+    ok, message, unsaved = asyncio.run(tencent.safe_refresh_token(name, auth_dir, {'refresh_token': 'old'}))
+    assert not ok and unsaved == fields
+    assert '写入账号文件失败' in message and '写入账号文件失败' in caplog.text
+    assert fields['refresh_token'] not in message + caplog.text

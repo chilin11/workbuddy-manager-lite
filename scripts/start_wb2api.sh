@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$ROOT"
 BIN="$ROOT/bin/wb2api"
 CONFIG="${WB_UPSTREAM_CONFIG:-$ROOT/upstream/config.json}"
 UPSTREAM="$ROOT/upstream"
@@ -23,9 +24,8 @@ if [ -n "${WB2A_LISTEN:-}" ]; then
   TARGET_LISTEN="$WB2A_LISTEN"
 fi
 unset WB2A_LISTEN
-if [ ! -f "$CONFIG" ]; then
-  python3 - "$CONFIG" "$AUTHDIR" "$LOGDIR" "$TARGET_LISTEN" <<'PY'
-import json, secrets, sys
+python3 - "$CONFIG" "$AUTHDIR" "$LOGDIR" "$TARGET_LISTEN" <<'PY'
+import json, os, secrets, sys, tempfile
 config, auth_dir, log_dir, listen = sys.argv[1:]
 doc = {
     'listen': listen,
@@ -48,13 +48,41 @@ doc = {
         'large_request_budget': 6,
     },
     'schedule': {'checkin_enabled': True, 'checkin_hours': [9, 21],
-                 'activity_enabled': True, 'keepalive_enabled': True},
+                 'activity_enabled': False, 'keepalive_enabled': True},
 }
-with open(config, 'w', encoding='utf-8') as fh:
-    json.dump(doc, fh, ensure_ascii=False, indent=2)
+missing = []
+if os.path.exists(config):
+    with open(config, encoding='utf-8') as fh:
+        existing = json.load(fh)
+    for section in ('upstream', 'features'):
+        values = existing.setdefault(section, {})
+        if not isinstance(values, dict):
+            sys.exit(f'wb2api: invalid config section: {section}')
+        for key, value in doc[section].items():
+            if key not in values:
+                values[key] = value
+                missing.append(f'{section}.{key}')
+    sched = existing.setdefault('schedule', {})
+    if not isinstance(sched, dict):
+        sys.exit('wb2api: invalid config section: schedule')
+    if 'activity_enabled' not in sched:
+        sched['activity_enabled'] = False
+        missing.append('schedule.activity_enabled')
+    doc = existing
+    if not missing:
+        sys.exit(0)
+path = os.path.realpath(config)
+with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=os.path.dirname(path), delete=False) as fh:
+    try:
+        json.dump(doc, fh, ensure_ascii=False, indent=2)
+        fh.flush()
+        os.replace(fh.name, path)
+    finally:
+        if os.path.exists(fh.name):
+            os.unlink(fh.name)
+if missing:
+    print('wb2api: 已补齐缺失的 Lite 安全配置（保留已有设置）：' + ', '.join(missing), file=sys.stderr)
 PY
-  chmod 600 "$CONFIG"
-fi
 LISTEN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("listen", ""))' "$CONFIG")
 validate_listen "$LISTEN" || { echo "wb2api listen must be 127.0.0.1:<port>, got: $LISTEN" >&2; exit 4; }
 if [ -f "$PIDFILE" ]; then

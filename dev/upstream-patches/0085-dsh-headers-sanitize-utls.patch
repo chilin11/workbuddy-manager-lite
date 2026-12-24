@@ -13,7 +13,7 @@ index ad8caff..8572b9d 100644
 +  "0084-cross-process-refresh-flock.patch": "cf5dd812930a419fc8fd349033e28fcf624c4bbee94b06136f15042ea719098e"
  }
 diff --git a/cmd/server/config.go b/cmd/server/config.go
-index ae0e488..595b1f9 100644
+index ae0e488..8a3e542 100644
 --- a/cmd/server/config.go
 +++ b/cmd/server/config.go
 @@ -128,6 +128,8 @@ type Config struct {
@@ -36,11 +36,71 @@ index ae0e488..595b1f9 100644
  	} `json:"features"`
  
  	Prompt struct {
+@@ -299,6 +305,12 @@ func Load(path string) (*Config, error) {
+ }
+ 
+ func applyEnv(c *Config) {
++	if n, err := strconv.Atoi(os.Getenv("WB2A_RESTRICTION_BREAKER_SEC")); err == nil && n >= 0 {
++		c.Features.RestrictionBreakerSec = n
++	}
++	if n, err := strconv.Atoi(os.Getenv("WB2A_LARGE_REQUEST_BUDGET")); err == nil {
++		c.Pool.LargeRequestBudget = n
++	}
+ 	if v := os.Getenv("WB2A_LISTEN"); v != "" {
+ 		c.Listen = v
+ 	}
+@@ -381,6 +393,19 @@ func applyEnv(c *Config) {
+ 			c.Upstream.HTTP2 = b
+ 		}
+ 	}
++	if v := os.Getenv("WB2A_TLS_MIMIC"); v != "" {
++		if b, err := strconv.ParseBool(v); err == nil {
++			c.Upstream.TLSMimic = b
++		}
++	}
++	if v := strings.TrimSpace(os.Getenv("WB2A_CHAT_PROFILE")); v != "" {
++		c.Upstream.ChatProfile = v
++	}
++	if v := os.Getenv("WB2A_ACCOUNT_SCOPED_SESSIONS"); v != "" {
++		if b, err := strconv.ParseBool(v); err == nil {
++			c.Features.AccountScopedSessions = b
++		}
++	}
+ 	if v := strings.TrimSpace(os.Getenv("WB2A_DEVICE_HEADERS")); v != "" {
+ 		c.Upstream.DeviceHeaders = v
+ 	}
+diff --git a/cmd/server/config_test.go b/cmd/server/config_test.go
+index 1b82387..94d03b0 100644
+--- a/cmd/server/config_test.go
++++ b/cmd/server/config_test.go
+@@ -848,3 +848,17 @@ func TestReasoningAsContentDefaultAndOverride(t *testing.T) {
+ 		t.Fatalf("环境变量 0 应关闭，实际 %v", c.ReasoningAsContent)
+ 	}
+ }
++
++func TestApplyEnvRestrictionAndLargeBudget(t *testing.T) {
++	c := Default()
++	t.Setenv("WB2A_RESTRICTION_BREAKER_SEC", "300")
++	t.Setenv("WB2A_LARGE_REQUEST_BUDGET", "9")
++	t.Setenv("WB2A_TLS_MIMIC", "true")
++	t.Setenv("WB2A_CHAT_PROFILE", "dsh5125")
++	t.Setenv("WB2A_ACCOUNT_SCOPED_SESSIONS", "true")
++	applyEnv(c)
++	if c.Features.RestrictionBreakerSec != 300 || c.Pool.LargeRequestBudget != 9 ||
++		!c.Upstream.TLSMimic || c.Upstream.ChatProfile != "dsh5125" || !c.Features.AccountScopedSessions {
++		t.Fatal("environment overrides not applied")
++	}
++}
 diff --git a/cmd/server/main.go b/cmd/server/main.go
-index d4c9918..1c2bb00 100644
+index d4c9918..6f0d228 100644
 --- a/cmd/server/main.go
 +++ b/cmd/server/main.go
-@@ -89,6 +89,7 @@ func main() {
+@@ -86,9 +86,12 @@ func main() {
+ 	p.SetMaxInFlightGlobal(cfg.Pool.MaxInFlightGlobal) // global 域在途分档（WAF 403 修复 P1-1，默认 2）
+ 	p.SetSoftRateMax(cfg.SoftRateMaxDur)               // 软冷却指数退避封顶（soft_rate_max，默认 2h）
+ 	// 账号级出口线路（issue #210）：面板绑在线路名上，这里把名字解析成地址。
++	headerTimeout := time.Duration(cfg.Upstream.HeaderTimeoutSeconds) * time.Second
++	upstream.ConfigureHeaderTimeout(headerTimeout)
  	upstream.ConfigureProxies(cfg.Proxies)
  	// 出站 HTTP/2（issue #392）：默认关闭，开启后由标准库按 ALPN 协商。
  	upstream.ConfigureHTTP2(cfg.Upstream.HTTP2)
@@ -48,7 +108,19 @@ index d4c9918..1c2bb00 100644
  	if cfg.Upstream.HTTP2 {
  		log.Printf("出站 HTTP/2 已启用（upstream.http2=true）——请确认 SSE 长流与代理线路可用")
  	}
-@@ -198,6 +199,7 @@ func main() {
+@@ -154,10 +157,7 @@ func main() {
+ 	// 短 RPC 总时长上限（refresh/checkin/balance/FetchModels），语义不变。
+ 	up.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
+ 	// 聊天 SSE 首字节前（响应头）上限：cfg 已 normalize（缺省回落 timeout_seconds）。
+-	up.HeaderTimeout = time.Duration(cfg.Upstream.HeaderTimeoutSeconds) * time.Second
+-	if tr, ok := up.ChatHTTP.Transport.(*http.Transport); ok {
+-		tr.ResponseHeaderTimeout = up.HeaderTimeout
+-	}
++	up.HeaderTimeout = headerTimeout
+ 	// 聊天 SSE 流中空闲上限（S3 空闲监控读取）。
+ 	up.IdleTimeout = time.Duration(cfg.Upstream.IdleTimeoutSeconds) * time.Second
+ 	up.SanitizeFingerprints = cfg.Features.SanitizeBlacklistFingerprints
+@@ -198,6 +198,7 @@ func main() {
  	up.GzipBody = cfg.Upstream.GzipBody
  	// 账号级稳定设备头开关（issue #516）：默认注入；"off" 用于 A/B 排查风控。
  	up.DisableDeviceHeaders = strings.EqualFold(strings.TrimSpace(cfg.Upstream.DeviceHeaders), "off")
@@ -56,7 +128,7 @@ index d4c9918..1c2bb00 100644
  	// global realm 双域路由（config global 段）：base 空回落内置默认 https://www.workbuddy.ai；
  	// GlobalEnabled 与 auth 包开关一致（双保险第二道闸在 upstream.globalOn）。
  	up.ChatBaseGlobal = cfg.Global.ChatBase
-@@ -285,7 +287,9 @@ func main() {
+@@ -285,7 +286,9 @@ func main() {
  		// global realm 开关（handler 侧第三道闸：modelList 据此决定是否列 global 名单）。
  		GlobalEnabled: cfg.Global.Enabled,
  		// 运维管理端点开关（config admin.enabled，默认 false）。
@@ -132,12 +204,198 @@ index e25b1f4..e5c6943 100644
 +golang.org/x/crypto v0.36.0/go.mod h1:Y4J0ReaxCR1IMaabaSMugxJES1EpwhBHhv2bDHklZvc=
 +golang.org/x/sys v0.31.0 h1:ioabZlmFYtWhL+TRYpcnNlLwhyxaM9kWTDEmfnprqik=
 +golang.org/x/sys v0.31.0/go.mod h1:BJP2sWEmIv4KK5OTEluFJCKSidICx8ciO85XgH3Ak8k=
+diff --git a/internal/auth/auth.go b/internal/auth/auth.go
+index 0f728d3..6c5a7b7 100644
+--- a/internal/auth/auth.go
++++ b/internal/auth/auth.go
+@@ -45,7 +45,8 @@ type Auth struct {
+ 	// 为什么存在这个字段：面板早就能给账号绑线路，但上游此前完全不读它 —— 于是
+ 	// 「每个号一条出口」只是界面上看起来生效，真正的对话流量还是全池共用宿主出口
+ 	// （多号同 IP 容易被平台关联）。现在上游按它选 transport（见 upstream.TransportFor）。
+-	ProxyName string
++	ProxyName    string
++	proxySession json.RawMessage
+ 	// DeviceToken 设备风控 Token（X-Device-Token 头），来源 auth 文件的 device_token 键。
+ 	// 缺省为空 = 不注入该头（容器内无桌面端 Turing SDK 的常见部署）。
+ 	// 手写扁平形 auth 文件可直接写 "device_token": "..."；插件 OAuth 嵌套形
+@@ -253,6 +254,23 @@ func (a *Auth) BackfillRealm() (bool, string) {
+ 	return true, r
+ }
+ 
++func (a *Auth) RefreshSnapshot() *Auth {
++	a.Lock()
++	defer a.Unlock()
++	return &Auth{
++		realm:        a.realm,
++		AccessToken:  a.AccessToken,
++		RefreshToken: a.RefreshToken,
++		ExpiresAt:    a.ExpiresAt,
++		Domain:       a.Domain,
++		UID:          a.UID,
++		EnterpriseID: a.EnterpriseID,
++		Nickname:     a.Nickname,
++		DeviceToken:  a.DeviceToken,
++		ProxyName:    a.ProxyName,
++	}
++}
++
+ // RealmStored 直读持久化的 realm 标识（可能为空 = 未 backfill 的旧文件，Realm() 会 fallback）。
+ func (a *Auth) RealmStored() string {
+ 	a.mu.Lock()
+@@ -375,6 +393,7 @@ func Parse(raw []byte) (*Auth, error) {
+ 	if strings.TrimSpace(a.AccessToken) == "" {
+ 		return nil, fmt.Errorf("parse_error: missing accessToken")
+ 	}
++	a.proxySession = probe["proxy_session"]
+ 	return &a, nil
+ }
+ 
+@@ -412,6 +431,9 @@ func (a *Auth) SaveAtomic() error {
+ 	// ProxyName 同理非空才写回：**刷新 token 会整份重建文件**，不保留就等于把面板
+ 	// 绑好的出口线路静默解绑（出口随之改变，而这类变化没人会发现）。空值不写，
+ 	// 避免在没绑线路的文件里引入空键。
++	if len(a.proxySession) > 0 {
++		doc["proxy_session"] = a.proxySession
++	}
+ 	if a.ProxyName != "" {
+ 		doc["proxy"] = a.ProxyName
+ 	}
+diff --git a/internal/auth/proxy_field_test.go b/internal/auth/proxy_field_test.go
+index 6cd025b..fb30405 100644
+--- a/internal/auth/proxy_field_test.go
++++ b/internal/auth/proxy_field_test.go
+@@ -91,3 +91,30 @@ func mustRead(t *testing.T, p string) []byte {
+ }
+ 
+ var _ = strings.TrimSpace
++
++func TestSaveAtomicPreservesProxySessionAndRefreshRealm(t *testing.T) {
++	for _, raw := range []string{`{"auth":{"accessToken":"test","realm":"global"},"proxy_session":"session"}`, `{"accessToken":"test","realm":"global","proxy_session":"session"}`} {
++		a, err := Parse([]byte(raw))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if a.RefreshSnapshot().RealmStored() != "global" {
++			t.Fatal("refresh lost realm")
++		}
++		a.FilePath = filepath.Join(t.TempDir(), "test.json")
++		if err := a.SaveAtomic(); err != nil {
++			t.Fatal(err)
++		}
++		b, err := os.ReadFile(a.FilePath)
++		if err != nil {
++			t.Fatal(err)
++		}
++		var fields map[string]json.RawMessage
++		if err := json.Unmarshal(b, &fields); err != nil {
++			t.Fatal(err)
++		}
++		if string(fields["proxy_session"]) != `"session"` {
++			t.Fatal("lost proxy_session")
++		}
++	}
++}
+diff --git a/internal/prompt/prompt.go b/internal/prompt/prompt.go
+index 0d885fe..370c923 100644
+--- a/internal/prompt/prompt.go
++++ b/internal/prompt/prompt.go
+@@ -138,7 +138,8 @@ func Rewrite(body []byte, systemPrompt string) []byte {
+ 			continue
+ 		}
+ 		role, _ := mm["role"].(string)
+-		if role == "system" || role == "developer" {
++		normRole := strings.ToLower(strings.TrimSpace(role))
++		if normRole == "system" || normRole == "developer" {
+ 			continue
+ 		}
+ 		kept = append(kept, m)
+@@ -185,7 +186,7 @@ func MoveSystemToUser(body []byte) ([]byte, bool) {
+ 			continue
+ 		}
+ 		role, _ := mm["role"].(string)
+-		switch role {
++		switch strings.ToLower(strings.TrimSpace(role)) {
+ 		case "system", "developer":
+ 			switch content := mm["content"].(type) {
+ 			case string:
+@@ -249,7 +250,8 @@ func MoveSystemToUser(body []byte) ([]byte, bool) {
+ 			continue
+ 		}
+ 		role, _ := mm["role"].(string)
+-		if role == "system" || role == "developer" {
++		normRole := strings.ToLower(strings.TrimSpace(role))
++		if normRole == "system" || normRole == "developer" {
+ 			continue
+ 		}
+ 		if i == firstUser {
+diff --git a/internal/prompt/prompt_test.go b/internal/prompt/prompt_test.go
+index c97e291..b303d36 100644
+--- a/internal/prompt/prompt_test.go
++++ b/internal/prompt/prompt_test.go
+@@ -481,3 +481,22 @@ func TestAppendRoleVariantStopsRun(t *testing.T) {
+ 		t.Errorf("role variant changed: %v", msgs[2])
+ 	}
+ }
++
++func TestMoveSystemToUserCaseInsensitiveRoles(t *testing.T) {
++	in := []byte(`{"messages":[{"role":"SYSTEM","content":"upper-sys"},{"role":"Developer","content":"dev-sys"},{"role":"user","content":"hello"}]}`)
++	out, ok := MoveSystemToUser(in)
++	if !ok {
++		t.Fatal("expected MoveSystemToUser to succeed on uppercase SYSTEM/Developer roles")
++	}
++	roles := systemRoles(t, out)
++	if len(roles) != 2 || roles[0] != "system" || roles[1] != "user" {
++		t.Fatalf("expected original SYSTEM/Developer removed, got roles=%v body=%s", roles, out)
++	}
++	var obj map[string]any
++	_ = json.Unmarshal(out, &obj)
++	msgs := obj["messages"].([]any)
++	userText, _ := msgs[1].(map[string]any)["content"].(string)
++	if !strings.Contains(userText, "upper-sys") || !strings.Contains(userText, "dev-sys") {
++		t.Fatalf("expected moved system text in user message, got %q", userText)
++	}
++}
+diff --git a/internal/scheduler/scheduler.go b/internal/scheduler/scheduler.go
+index 5e8a3eb..79d8790 100644
+--- a/internal/scheduler/scheduler.go
++++ b/internal/scheduler/scheduler.go
+@@ -5,7 +5,6 @@ package scheduler
+ import (
+ 	"context"
+ 	"errors"
+-	"fmt"
+ 	"log"
+ 	"os"
+ 	"sort"
+@@ -15,6 +14,7 @@ import (
+ 	"workbuddy2api/internal/auth"
+ 	"workbuddy2api/internal/logfmt"
+ 	"workbuddy2api/internal/pool"
++	"workbuddy2api/internal/session"
+ 	"workbuddy2api/internal/upstream"
+ )
+ 
+@@ -665,11 +665,11 @@ func (s *Scheduler) runActivity(ctx context.Context) {
+ 			}
+ 		}
+ 		first = false
+-		// N 条共用同一 conversationId（同会话），requestId 各自独立（每条一个）。
+-		cid := fmt.Sprintf("wb2api-%d", time.Now().UnixMilli())
++		// N 条共用同一中性 32 位 hex conversationId（无工具特征前缀），requestId 各自独立。
++		cid := session.NewMessageID()
+ 		ok := 0
+ 		for i := 1; i <= count; i++ {
+-			rid := fmt.Sprintf("%s-r%d", cid, i)
++			rid := session.NewMessageID()
+ 			if err := s.cfg.Upstream.ReportChatActivity(a, cid, rid); err != nil {
+ 				log.Printf("activity %s: report %d/%d: %v", logfmt.Label(a.UID, a.Nickname), i, count, err)
+ 				break // 本号上报失败：不再续发，streak 自检无意义
 diff --git a/internal/server/dsh_hardening_test.go b/internal/server/dsh_hardening_test.go
 new file mode 100644
-index 0000000..3a7aa58
+index 0000000..24e128d
 --- /dev/null
 +++ b/internal/server/dsh_hardening_test.go
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,370 @@
 +package server
 +
 +import (
@@ -423,8 +681,93 @@ index 0000000..3a7aa58
 +		t.Fatalf("failed MoveSystemToUser retry must NOT cache sysKey in dshLRU")
 +	}
 +}
++
++func TestDSH11128LastRoundRetryAndStableConversationID(t *testing.T) {
++	exp := time.Now().Add(time.Hour).Unix()
++	p := pool.New("")
++	p.Add(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: exp, Domain: "https://www.workbuddy.ai"})
++
++	var convIDs []string
++	up := upstream.New()
++	up.GlobalEnabled = true
++	up.ChatHTTP = &http.Client{
++		Transport: dshRTFunc(func(r *http.Request) (*http.Response, error) {
++			convIDs = append(convIDs, r.Header.Get("X-Conversation-ID"))
++			var obj map[string]any
++			_ = json.NewDecoder(r.Body).Decode(&obj)
++			msgs := obj["messages"].([]any)
++			firstRole, _ := msgs[0].(map[string]any)["role"].(string)
++			firstContent, _ := msgs[0].(map[string]any)["content"].(string)
++			if firstRole == "system" && strings.Contains(firstContent, "strict-sys") {
++				return sseResponse(400, `{"code":11128,"msg":"request illegal","displayTips":{"zh":"这次调用没通过渠道校验"}}`), nil
++			}
++			return sseResponse(200, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"), nil
++		}),
++	}
++	h := NewHandler(Config{
++		Pool:                  p,
++		Upstream:              up,
++		MaxRotate:             1, // last round == first round
++		GlobalEnabled:         true,
++		CrossRealm:            "merge",
++		AccountScopedSessions: true,
++	})
++	reqBody := `{"model":"global:deepseek-v4.1-flash","stream":false,"messages":[{"role":"system","content":"strict-sys"},{"role":"user","content":"hello"}]}`
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", bytes.NewBufferString(reqBody)))
++	if rec.Code != 200 {
++		t.Fatalf("expected 200 via MoveSystemToUser even with MaxRotate=1, got %d: %s", rec.Code, rec.Body.String())
++	}
++	if len(convIDs) < 2 || convIDs[0] == "" {
++		t.Fatalf("expected >=2 calls with non-empty X-Conversation-ID, got %v", convIDs)
++	}
++	for idx, cid := range convIDs {
++		if cid != convIDs[0] {
++			t.Fatalf("expected stable X-Conversation-ID on same-account 11128 retry, call %d=%q != %q (all=%v)", idx, cid, convIDs[0], convIDs)
++		}
++	}
++}
++
++func TestAccountRotationRederivesTraceID(t *testing.T) {
++	exp := time.Now().Add(time.Hour).Unix()
++	p := pool.New("")
++	p.Add(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: exp, Domain: "https://www.workbuddy.ai"})
++	p.Add(&auth.Auth{UID: "u2", AccessToken: "at2", ExpiresAt: exp, Domain: "https://www.workbuddy.ai"})
++	p.SetRandomSource(func(int64) int64 { return 0 })
++
++	var traceIDs []string
++	up := upstream.New()
++	up.GlobalEnabled = true
++	up.ChatHTTP = &http.Client{
++		Transport: dshRTFunc(func(r *http.Request) (*http.Response, error) {
++			traceIDs = append(traceIDs, r.Header.Get("X-Trace-ID"))
++			if len(traceIDs) == 1 {
++				return sseResponse(500, `{"error":{"message":"transient"}}`), nil
++			}
++			return sseResponse(200, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"), nil
++		}),
++	}
++	h := NewHandler(Config{
++		Pool:                  p,
++		Upstream:              up,
++		MaxRotate:             3,
++		GlobalEnabled:         true,
++		CrossRealm:            "merge",
++		AccountScopedSessions: true,
++	})
++	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"global:deepseek-v4.1-flash","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
++	req.Header.Set("X-Trace-ID", "0123456789abcdef0123456789abcdef")
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, req)
++	if rec.Code != 200 {
++		t.Fatalf("expected 200, got %d", rec.Code)
++	}
++	if len(traceIDs) != 2 || traceIDs[0] == "" || traceIDs[1] == "" || traceIDs[0] == traceIDs[1] {
++		t.Fatalf("expected distinct X-Trace-ID across rotated accounts, got %v", traceIDs)
++	}
++}
 diff --git a/internal/server/handler.go b/internal/server/handler.go
-index 54b933d..ffd8bdc 100644
+index 54b933d..77a6097 100644
 --- a/internal/server/handler.go
 +++ b/internal/server/handler.go
 @@ -3,7 +3,9 @@ package server
@@ -565,7 +908,22 @@ index 54b933d..ffd8bdc 100644
  	if h.cfg.PromptMode == "custom" && h.cfg.PromptText != "" {
  		body = prompt.Rewrite(body, h.cfg.PromptText)
  	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" && !h.degrade.Active() {
-@@ -925,7 +1009,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -815,8 +899,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		hotAccounts = h.largeExclusions(time.Now())
+ 	}
+ 
++	origBody := body
++	maxAttempts := h.cfg.MaxRotate
++	if maxAttempts < 1 {
++		maxAttempts = 1
++	}
+ 	modelBlocksCleared := false
+-	for i := 0; i < h.cfg.MaxRotate; i++ {
++	for i := 0; i < maxAttempts; i++ {
+ 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
+ 		var acct *auth.Auth
+ 		if stickyUID != "" && !(budgetMode && hotAccounts[stickyUID]) {
+@@ -925,7 +1014,29 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  		}
  		// 传 r.Context()：客户端断连/请求取消立即中断在途上游调用并释放租约，
  		// 不再让"幽灵请求"占满账号在途名额直到 IdleTimeout。
@@ -579,28 +937,44 @@ index 54b933d..ffd8bdc 100644
 +			}
 +		}
 +		// Account-scoped conversation isolation: each account gets its own derived
-+		// X-Conversation-ID, and rotating to another account starts a fresh request ID.
++		// X-Conversation-ID anchored to the pre-migration body (so a same-account 11128
++		// MoveSystemToUser retry keeps the same session ID), and rotating to another
++		// attempt/account starts a fresh request/trace ID.
 +		attemptMeta := chatMeta
 +		if h.cfg.AccountScopedSessions {
-+			attemptMeta.ConversationID = session.ConversationIDForAccount(body, sessKey, acct.UID)
++			attemptMeta.ConversationID = session.ConversationIDForAccount(origBody, sessKey, acct.UID)
 +			if i > 0 {
 +				attemptMeta.ConversationRequestID = session.RequestIDForKey("acct:" + acct.UID + ":" + chatMeta.ConversationRequestID)
++				if chatMeta.TraceID != "" {
++					attemptMeta.TraceID = session.RequestIDForKey("trace:" + acct.UID + ":" + chatMeta.TraceID)
++				}
 +			}
 +		}
 +		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, attemptMeta)
  		// 分类信封一次成型：upstream 已在错误路径返回 *upstream.Error（Kind +
  		// Retry-After 头解析，见 ChatStreamContext 注释）。传输层错误（非 *Error）走
  		// 抖动换号分支；防御分支（terr 为 nil 但 status>=400，如 ErrNone 兜底）回落
-@@ -966,6 +1067,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -966,6 +1077,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  					if moved, ok := prompt.MoveSystemToUser(body); ok {
  						body = moved
  						systemMoved = true
 +						movedBy11128 = true
++						// Grant one retry slot even when 11128 happens on the last
++						// rotation attempt (or when MaxRotate == 1).
++						if i+1 >= maxAttempts {
++							maxAttempts = i + 2
++						}
  						// 单账号池也能拿到重试机会（重试占一次轮换名额，与原账号解绑）。
  						delete(tried, acct.UID)
  						releaseHeld()
-@@ -1109,6 +1211,23 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -1107,8 +1224,29 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			// lastErr 携带完整 body（uerr.Msg 在 upstream 侧截断 200 字符，透传语义
+ 			// 5755fe3 要求原文全量）+ Kind/RetryAfter（末端映射与冷却时长共用）。
  			lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody), RetryAfter: uerr.RetryAfter}
++			if kind == upstream.ErrUpstreamQueue {
++				releaseHeld()
++				break
++			}
  			h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
  			fail(acct.UID)
 +			// 11140 account restriction is a hard stop: do not replay the same
@@ -623,7 +997,7 @@ index 54b933d..ffd8bdc 100644
  			// WAF IP 级 fail-fast（优先于 rotateBackoff 退避——IP 级拦截时退避无意义，
  			// 任务书设计纪律）：该次 WAF 403 喂入 IP 级状态机，若激活（短窗多号命中，
  			// IP 被拦而非账号）则立即终止轮转——继续换号只会把请求放大 MaxRotate 倍
-@@ -1123,6 +1242,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -1123,6 +1261,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  			continue
  		}
  		h.cfg.Pool.NoteSuccess(acct.UID)
@@ -633,7 +1007,7 @@ index 54b933d..ffd8bdc 100644
  		// 11102 负缓存清命：该账号该模型实测成功，立即解除避让（不必等 TTL 到期）。
  		// BlockModelClear 按 "11102" reason 前缀识别，只清 11102 条目、不碰 6004 独立冷却。
  		h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
-@@ -1364,6 +1486,17 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+@@ -1364,6 +1505,17 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
  		// 不需要异步核查（冗余）。立即换号。
  		h.cfg.Pool.CooldownUntilTomorrow4AM(uid, "余额不足")
  	case upstream.ErrSoftRate:
@@ -651,6 +1025,58 @@ index 54b933d..ffd8bdc 100644
  		// 统一对齐上游重置时间（重构核心）：只要 body 带「将在 … 重置」，无论业务
  		// code 是 6004 还是 11140 rate-limiting 等形态，都精确冷却到该墙钟、绝不
  		// softStreak 指数堆加。
+@@ -1403,8 +1555,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+ 	case upstream.ErrSessionDead:
+ 		h.cfg.Pool.Disable(uid, "12153 session dead")
+ 	case upstream.ErrUpstreamQueue:
+-		// 排队是全局队列，与账号无关：不冷却、不计数、不禁用。本次请求仍由调用方
+-		// 继续轮转（MaxRotate 兜住总次数），最终映射为 429 让客户端等待。
++		// 全局排队：不冷却、不计数、不禁用、不轮转。
+ 	case upstream.ErrAuthRejected:
+ 		// 纯 401（无 12153、无业务信封）：凭证被上游拒绝，但单次可能是网关抖动
+ 		// 或 token 轮换竞态 —— 不直接 Disable（chat 路径误判一次就是永久杀号），
+diff --git a/internal/server/handler_test.go b/internal/server/handler_test.go
+index 58d3412..9964786 100644
+--- a/internal/server/handler_test.go
++++ b/internal/server/handler_test.go
+@@ -2826,3 +2826,37 @@ func TestChatToolCallMismatchDoesNotRotateOrPenalize(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestQueueStopsAndKeepsSticky(t *testing.T) {
++	st := newBindStore()
++	sess := session.New(session.Config{TTL: time.Minute, Store: st, Available: func() []string { return []string{"first", "other"} }})
++	p := testPoolWith(&auth.Auth{UID: "first", AccessToken: "one", ExpiresAt: 9999999999}, &auth.Auth{UID: "other", AccessToken: "two", ExpiresAt: 9999999999})
++	calls := 0
++	up := newFakeUpstream(t, func(string) (int, string, bool) { calls++; return 503, `{"code":6021,"msg":"queue"}`, false })
++	h := NewHandler(Config{Pool: p, Upstream: up, Session: sess, MaxRotate: 3})
++	sess.Bind("conv-1", "first")
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[],"metadata":{"conversation_id":"conv-1"}}`)))
++	if rec.Code != 429 || calls != 1 || !strings.Contains(rec.Body.String(), "6021") {
++		t.Fatalf("code=%d calls=%d body=%s", rec.Code, calls, rec.Body)
++	}
++	if uid, ok := st.lastUID("conv-1"); !ok || uid != "first" {
++		t.Fatal("lost binding")
++	}
++	for _, state := range p.List() {
++		if state.InFlight != 0 || state.Cooling || state.ConsecutiveFails != 0 {
++			t.Fatal("queue changed account availability")
++		}
++	}
++}
++
++func TestLastAttemptPreservesChannelRejection(t *testing.T) {
++	p := testPoolWith(&auth.Auth{UID: "first", AccessToken: "one", ExpiresAt: 9999999999})
++	up := newFakeUpstream(t, func(string) (int, string, bool) { return 400, channelCheckBody(), false })
++	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "passthrough", MaxRotate: 1})
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"system","content":"test"},{"role":"user","content":"hello"}]}`)))
++	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "11128") {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
++	}
++}
 diff --git a/internal/server/restriction_gate.go b/internal/server/restriction_gate.go
 new file mode 100644
 index 0000000..e42b40d
@@ -720,6 +1146,91 @@ index 0000000..e42b40d
 +	}
 +	return false, time.Time{}
 +}
+diff --git a/internal/server/tool_search.go b/internal/server/tool_search.go
+index 86b4c99..478f1f9 100644
+--- a/internal/server/tool_search.go
++++ b/internal/server/tool_search.go
+@@ -43,6 +43,10 @@ const toolSearchQuotaCooldown = 10 * time.Minute
+ //   - 15001（quota_web_search）→ 账号软冷却 + 换号重试；全部号配额耗尽 → 429 透传。
+ //   - global realm：上游无公开 agenttool 域，选到 global 号即跳过（不试错）。
+ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
++	if broken, until := h.restrictionGate.active(); broken {
++		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "pool_restricted_breaker", "until": until.Format(time.RFC3339)})
++		return
++	}
+ 	start := time.Now()
+ 	var req toolSearchRequest
+ 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+@@ -111,10 +115,32 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 		h.cfg.Pool.Release(acct.UID)
+ 
+ 		var uerr *upstream.Error
++		var restrictionBody string
+ 		if errors.As(err, &uerr) {
++			if upstream.CodeOf(uerr.Msg) == "11140" || upstream.IsUpstreamRestriction(uerr.Msg) {
++				restrictionBody = uerr.Msg
++			}
++		} else if resp != nil && (resp.Code == 11140 || upstream.IsUpstreamRestriction(resp.Msg)) {
++			raw, _ := json.Marshal(map[string]any{"code": 11140, "msg": resp.Msg})
++			restrictionBody = string(raw)
++		}
++		if restrictionBody != "" {
++			h.restrictionGate.noteRestriction(acct.UID, h.cfg.RestrictionBreakerDur)
++			if upstream.IsUpstreamRestriction(restrictionBody) || strings.Contains(strings.ToLower(restrictionBody), "request illegal") {
++				h.applyErrorPolicy(acct.UID, upstream.ErrAccountFault, restrictionBody, "", uerr)
++			} else {
++				h.cfg.Pool.Cooldown(acct.UID, pool.CoolSoft, h.cfg.SoftCooldown, "search restricted (11140)")
++			}
++			writeJSON(w, http.StatusForbidden, map[string]any{"error": "account_restricted", "code": 11140})
++			return
++		}
++		if uerr != nil {
+ 			lastStatus = uerr.Status
+ 			lastBody = uerr.Msg
+ 			switch uerr.Kind {
++			case upstream.ErrUpstreamQueue:
++				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "upstream_queue", "msg": uerr.Msg})
++				return
+ 			case upstream.ErrSoftRate, upstream.ErrAccountFault, upstream.ErrWafBlock,
+ 				upstream.ErrServer, upstream.ErrNotFound:
+ 				// 账号级可轮转故障：走既有错误策略（冷却/计数）+ 换号。
+diff --git a/internal/server/tool_search_test.go b/internal/server/tool_search_test.go
+index 4e9b85f..8592791 100644
+--- a/internal/server/tool_search_test.go
++++ b/internal/server/tool_search_test.go
+@@ -8,6 +8,7 @@ import (
+ 	"strings"
+ 	"sync"
+ 	"testing"
++	"time"
+ 
+ 	"workbuddy2api/internal/auth"
+ 	"workbuddy2api/internal/upstream"
+@@ -225,3 +226,24 @@ func TestToolSearchNoAccounts503(t *testing.T) {
+ 		t.Fatalf("want 503, got %d", res.Code)
+ 	}
+ }
++
++func TestSearchRestrictionStopsAndFeedsGate(t *testing.T) {
++	for _, status := range []int{200, 403} {
++		calls := 0
++		up := newFakeUpstream(t, func(string) (int, string, bool) {
++			calls++
++			return status, `{"msg":"` + strings.Repeat("x", 240) + `","code":11140}`, false
++		})
++		up.AgentToolBaseOverride = "https://fake.example"
++		h := newSearchHandler(up, &auth.Auth{UID: "first", AccessToken: "one"}, &auth.Auth{UID: "other", AccessToken: "two"})
++		h.cfg.RestrictionBreakerDur = time.Minute
++		h.restrictionGate.noteRestriction("prior", time.Minute)
++		for _, want := range []int{403, 503} {
++			rec := httptest.NewRecorder()
++			h.ServeHTTP(rec, searchReq(`{"query":"test"}`))
++			if rec.Code != want || calls != 1 {
++				t.Fatalf("status=%d want=%d got=%d calls=%d", status, want, rec.Code, calls)
++			}
++		}
++	}
++}
 diff --git a/internal/session/ids.go b/internal/session/ids.go
 index 96402db..f92791b 100644
 --- a/internal/session/ids.go
@@ -740,10 +1251,66 @@ index 96402db..f92791b 100644
  func ConversationIDForHeaders(body []byte, sessKey string) string {
  	if v := ResolveConversationID(body); v != "" {
  		return v
+diff --git a/internal/upstream/agenttool_search.go b/internal/upstream/agenttool_search.go
+index 765c7bb..5bc8e57 100644
+--- a/internal/upstream/agenttool_search.go
++++ b/internal/upstream/agenttool_search.go
+@@ -113,6 +113,12 @@ func (c *Client) AgentToolSearch(ctx context.Context, a *auth.Auth, req AgentToo
+ 	// 官方指纹头组（与 chat/billing 同管线，见 headers.go 注释）。
+ 	c.CommonHeaders(httpReq, a)
+ 	c.injectAttribution(httpReq)
++	if c.isDSH5125() {
++		ver, _, _ := dshProfileMeta(a != nil && a.IsGlobal())
++		if httpReq.Header.Get("X-IDE-Version") != "" {
++			httpReq.Header.Set("X-IDE-Version", ver)
++		}
++	}
+ 	if at := a.AccessTokenValue(); at != "" {
+ 		httpReq.Header.Set("Authorization", "Bearer "+at)
+ 	} else {
+@@ -124,7 +130,7 @@ func (c *Client) AgentToolSearch(ctx context.Context, a *auth.Auth, req AgentToo
+ 	if a != nil && !a.IsGlobal() {
+ 		if a.EnterpriseID != "" {
+ 			httpReq.Header.Set("X-Enterprise-Id", a.EnterpriseID)
+-		} else {
++		} else if !c.isDSH5125() {
+ 			httpReq.Header.Set("X-No-Enterprise-Id", "1")
+ 		}
+ 		if d := a.DomainValue(); d != "" {
+@@ -157,11 +163,15 @@ func (c *Client) AgentToolSearch(ctx context.Context, a *auth.Auth, req AgentToo
+ 
+ 	// 非成功状态：走统一分类（与 doJSON 同口径），调用方按 Kind 处置。
+ 	if resp.StatusCode >= 400 {
+-		kind := Classify(resp.StatusCode, string(raw))
++		msg := string(raw)
++		kind := Classify(resp.StatusCode, msg)
+ 		if kind == ErrNone {
+ 			kind = ErrClient
+ 		}
+-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
++		if CodeOf(msg) == "11140" || IsUpstreamRestriction(msg) {
++			return nil, &Error{Kind: ErrAccountFault, Status: resp.StatusCode, Msg: msg}
++		}
++		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(msg, 200)}
+ 	}
+ 
+ 	var out AgentToolSearchResponse
 diff --git a/internal/upstream/client.go b/internal/upstream/client.go
-index 70b5869..088c020 100644
+index 70b5869..a0093b3 100644
 --- a/internal/upstream/client.go
 +++ b/internal/upstream/client.go
+@@ -63,9 +63,9 @@ const (
+ 	// 一次误判就是永久杀号。故单列一类，由 handler 走「连续 N 次才禁用」的计数
+ 	// 路径（与 12153 的 NoteSessionDead 同口径、共用计数器）。
+ 	ErrAuthRejected
+-	// ErrUpstreamQueue 上游「排队等待」（429 + 业务码 6020 / queue.waiting.title）
++	// ErrUpstreamQueue 上游「排队等待」（429/503 + 业务码 6020 / queue.waiting.title）
+ 	// 不是账号级限流：队列按账号等级全局共享，换号不会改变排队位置。账号不冷却、
+-	// 不计数、不禁用；请求仍按 MaxRotate 轮转，最终以 429 返回让客户端等待。
++	// 不计数、不禁用；立即返回 429 让客户端等待。
+ 	ErrUpstreamQueue
+ )
+ 
 @@ -357,6 +357,12 @@ var (
  // softRateTimeLayout 上游重置时间的格式（无时区后缀；时区固定 UTC+8）。
  const softRateTimeLayout = "2006-01-02 15:04:05"
@@ -757,7 +1324,16 @@ index 70b5869..088c020 100644
  // IsModelRateLimit 报告 429 body 是否明确指向模型级限流（业务 code 6004）。
  // 用于区分"账号级软限流"（按账号冷却）与"模型级用量限流"（切模型即可用）。
  func IsModelRateLimit(body string) bool {
-@@ -642,7 +648,7 @@ func IsUpstreamQueue(body string) bool {
+@@ -631,7 +637,7 @@ func isToolCallMismatch(lower string) bool {
+ 		codeMarker(lower, "11148")
+ }
+ 
+-// IsUpstreamQueue 是否为「上游排队」而非账号限流：429 + 6020 / queue.waiting。
++// IsUpstreamQueue 是否为「上游排队」而非账号限流：429/503 + 6020 / queue.waiting。
+ //
+ // 6020 的 queue_position 只随全局队列推进，换账号不会变好；把它当账号级 429
+ // 会按 600s 冷却每个被轮到的号（任务现场 6 条请求冷 18 个健康号）。
+@@ -642,10 +648,13 @@ func IsUpstreamQueue(body string) bool {
  	if strings.Contains(strings.ToLower(body), "queue.waiting") {
  		return true
  	}
@@ -766,8 +1342,20 @@ index 70b5869..088c020 100644
  }
  
  func Classify(status int, body string) ErrKind {
-@@ -693,6 +699,10 @@ func Classify(status int, body string) ErrKind {
- 	if status == http.StatusTooManyRequests && IsUpstreamQueue(body) {
++	if IsUpstreamRestriction(body) {
++		return ErrAccountFault
++	}
+ 	// 11102「该后端无此模型」须最先判：它是「模型在后端不存在」的确定性答复，语义比
+ 	// 计费/限流都更具体——若不先判，msg 里的 "service info not found" 虽不含余额词、
+ 	// 但可能被更宽的 4xx 兜底归为 ErrClient（只换号不避让），该坏号会留在池内反复被选中。
+@@ -689,10 +698,14 @@ func Classify(status int, body string) ErrKind {
+ 		return ErrHardCredit
+ 	}
+ 	// 6020「排队等待」不是账号级限流：队列全局共享，账号不该被冷却。必须判在
+-	// 通用 429 兜底之前（issue #416）。只认 429，200 + 6020 文案不改变分类。
+-	if status == http.StatusTooManyRequests && IsUpstreamQueue(body) {
++	// 通用 429 兜底之前（issue #416）。只认 429/503，200 + 6020 文案不改变分类。
++	if (status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable) && IsUpstreamQueue(body) {
  		return ErrUpstreamQueue
  	}
 +	// 14003 / 14024 单模型拥堵/池限额：归 ErrSoftRate，在 applyErrorPolicy 仅短冷 (uid, model)。
@@ -777,7 +1365,7 @@ index 70b5869..088c020 100644
  	// status==429 先于 hardRule（fork-scan-absorb T-3）：限流响应 body
  	// 高频携带 "quota exceeded"/"额度不足" 等跨两界措辞，hardRule 先判会误归
  	// ErrHardCredit 硬冷却到次日 04:00。402 真余额在上层已判；非 429 的 quota
-@@ -875,6 +885,9 @@ type Client struct {
+@@ -875,6 +888,9 @@ type Client struct {
  	// （仅 X-Product="SaaS"，不设 X-IDE-*）；配其他值则四头跟随该值。
  	ClientName string
  
@@ -787,15 +1375,121 @@ index 70b5869..088c020 100644
  	// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` + B 段的
  	// X-IDE-Version）。空 = 内置默认 defaultClientVersion（对齐官方 5.11.3 分发包）。
  	// config upstream.client_version 覆盖。
+@@ -1185,7 +1201,7 @@ type refreshFlight struct {
+ }
+ 
+ // RefreshToken 刷新 access token；成功时更新 a 的字段（缺省值保留旧值），
+-// 调用方负责 SaveAtomic。
++// 配置 FilePath 时在跨进程锁内 SaveAtomic，保存失败向调用方返回错误。
+ //
+ // 单飞（single-flight）+ 跨进程兜底（issue:RT 一次性轮换）：
+ //   - 同 UID 并发刷新时只放第一个真正打上游，其余等在 done 上复用其结果。
+@@ -1235,10 +1251,15 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
+ 			// caller must never release .lock before the rotated RT is durable on disk.
+ 			if err == nil && a.FilePath != "" {
+ 				a.BackfillRealm()
+-				err = a.SaveAtomic()
++				if saveErr := a.SaveAtomic(); saveErr != nil {
++					err = fmt.Errorf("persist refreshed credentials: %w", saveErr)
++				}
+ 			}
+ 		}
+ 		unlock()
++		if !adopted && err == nil && c.OnRefreshSuccess != nil {
++			c.OnRefreshSuccess(a.UID)
++		}
+ 	}
+ 
+ 	c.refreshMu.Lock()
+@@ -1358,46 +1379,25 @@ func (c *Client) refreshTokenCore(a *auth.Auth) (err error) {
+ 			log.Printf("WARN: [upstream] refresh failed uid=%s rt_fp12=%s: %v", a.UID, fp, err)
+ 		}
+ 	}()
+-	defer func() {
+-		if err == nil && c.OnRefreshSuccess != nil {
+-			c.OnRefreshSuccess(a.UID)
+-		}
+-	}()
+ 	// 第 1 段（锁内）：读快照。
+-	a.Lock()
+-	rtSnapshot := a.RefreshToken
+-	atBefore := a.AccessToken
+-	a.Unlock()
++	hdrSnapshot := a.RefreshSnapshot()
++	rtSnapshot := hdrSnapshot.RefreshToken
++	atBefore := hdrSnapshot.AccessToken
+ 	if strings.TrimSpace(rtSnapshot) == "" {
+ 		return fmt.Errorf("no refreshToken")
+ 	}
+ 
+-	url := c.chatBase(a) + "/v2/plugin/auth/token/refresh"
++	url := c.chatBase(hdrSnapshot) + "/v2/plugin/auth/token/refresh"
+ 	ctx, cancel := context.WithTimeout(context.Background(), refreshIOTimeout)
+ 	defer cancel()
+ 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+ 	if err != nil {
+ 		return err
+ 	}
+-	// RefreshHeaders 读取 a 的字段（domain/uid 等）注入请求头——需在锁内取快照值，
+-	// 用一个显式逐字段拷贝的临时 auth 构造头（不拷贝 sync.Mutex，避免 vet copies-lock）。
+-	a.Lock()
+-	hdrSnapshot := auth.Auth{
+-		AccessToken:  a.AccessToken,
+-		RefreshToken: rtSnapshot,
+-		ExpiresAt:    a.ExpiresAt,
+-		Domain:       a.Domain,
+-		UID:          a.UID,
+-		EnterpriseID: a.EnterpriseID,
+-		Nickname:     a.Nickname,
+-		DeviceToken:  a.DeviceToken,
+-		ProxyName:    a.ProxyName,
+-	}
+-	a.Unlock()
+-	c.RefreshHeaders(req, &hdrSnapshot)
++	c.RefreshHeaders(req, hdrSnapshot)
+ 
+ 	// 网络 I/O（锁外，30s 上限）。
+-	data, err := c.doJSON(&hdrSnapshot, req)
++	data, err := c.doJSON(hdrSnapshot, req)
+ 	if err != nil {
+ 		var upstreamErr *Error
+ 		if errors.As(err, &upstreamErr) && upstreamErr.Status == 429 && c.OnRefreshRateLimit != nil {
+@@ -2048,7 +2048,11 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
+ 	}
+ 	c.CommonHeaders(req, a) // 复用共享请求头（Origin/Referer/UA/Accept/Content-Type）
+ 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
+-	resp, err := c.HTTP.Do(req)
++	hc, cerr := c.clientFor(a, false)
++	if cerr != nil {
++		return nil, cerr
++	}
++	resp, err := hc.Do(req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -2132,7 +2136,11 @@ func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
+ 		req.Header.Set("User-Agent", c.legacyCLIUA(a))
+ 	}
+ 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
+-	resp, err := c.HTTP.Do(req)
++	hc, cerr := c.clientFor(a, false)
++	if cerr != nil {
++		return nil, cerr
++	}
++	resp, err := hc.Do(req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
 diff --git a/internal/upstream/dsh_hardening_test.go b/internal/upstream/dsh_hardening_test.go
 new file mode 100644
-index 0000000..5e874a4
+index 0000000..fa714e6
 --- /dev/null
 +++ b/internal/upstream/dsh_hardening_test.go
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,533 @@
 +package upstream
 +
 +import (
++	"bufio"
 +	"context"
 +	"crypto/tls"
 +	"crypto/x509"
@@ -804,7 +1498,11 @@ index 0000000..5e874a4
 +	"net"
 +	"net/http"
 +	"net/http/httptest"
++	"net/url"
++	"runtime"
++	"strconv"
 +	"strings"
++	"sync"
 +	"testing"
 +
 +	"workbuddy2api/internal/auth"
@@ -907,6 +1605,9 @@ index 0000000..5e874a4
 +		cur := msgs[i].(map[string]any)["role"]
 +		next := msgs[i+1].(map[string]any)["role"]
 +		if prev == "tool" && cur == "assistant" && next == "user" {
++			if content, _ := msgs[i].(map[string]any)["content"].(string); strings.TrimSpace(content) == "" {
++				t.Fatal("empty assistant bridge")
++			}
 +			foundBridge = true
 +		}
 +	}
@@ -918,6 +1619,9 @@ index 0000000..5e874a4
 +func TestClassifyQueueAndModelCongestion(t *testing.T) {
 +	for _, code := range []string{"6020", "6021", "6022"} {
 +		body := `{"code":` + code + `,"msg":"queue busy"}`
++		if got := Classify(503, body); got != ErrUpstreamQueue {
++			t.Fatalf("503 code %s: %v", code, got)
++		}
 +		if got := Classify(429, body); got != ErrUpstreamQueue {
 +			t.Fatalf("code %s expected ErrUpstreamQueue, got %v", code, got)
 +		}
@@ -1026,8 +1730,314 @@ index 0000000..5e874a4
 +		t.Fatalf("expected SOCKS5 proxy listener to receive connection under tls_mimic=true")
 +	}
 +}
++
++func TestRestrictionWithoutIllegalMarker(t *testing.T) {
++	for _, status := range []int{400, 401, 403, 429, 503} {
++		if got := Classify(status, `{"code":11140,"msg":"unusual activity"}`); got != ErrAccountFault {
++			t.Errorf("status=%d kind=%v", status, got)
++		}
++	}
++}
++
++func TestHTTPConnectAndSocks5hUseUTLSNoALPN(t *testing.T) {
++	var mu sync.Mutex
++	var seenALPN [][]string
++	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(http.StatusOK)
++		_, _ = io.WriteString(w, r.Proto)
++	}))
++	target.EnableHTTP2 = true
++	target.TLS = &tls.Config{
++		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
++			cp := append([]string(nil), chi.SupportedProtos...)
++			mu.Lock()
++			seenALPN = append(seenALPN, cp)
++			mu.Unlock()
++			return nil, nil
++		},
++	}
++	target.StartTLS()
++	defer target.Close()
++
++	roots := x509.NewCertPool()
++	roots.AddCert(target.Certificate())
++
++	// 1) Local HTTP CONNECT proxy tunneling to target.
++	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer proxyLn.Close()
++	connectSeen := false
++	go func() {
++		for {
++			c, err := proxyLn.Accept()
++			if err != nil {
++				return
++			}
++			go func(clientConn net.Conn) {
++				defer clientConn.Close()
++				br := bufio.NewReader(clientConn)
++				req, err := http.ReadRequest(br)
++				if err != nil || req.Method != http.MethodConnect {
++					return
++				}
++				mu.Lock()
++				connectSeen = true
++				mu.Unlock()
++				up, err := net.Dial("tcp", req.Host)
++				if err != nil {
++					_, _ = io.WriteString(clientConn, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
++					return
++				}
++				defer up.Close()
++				_, _ = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
++				go func() { _, _ = io.Copy(up, br) }()
++				_, _ = io.Copy(clientConn, up)
++			}(c)
++		}
++	}()
++
++	proxyURL, _ := url.Parse("http://" + proxyLn.Addr().String())
++	connectDial := newHTTPConnectDialer(proxyURL)
++	trHTTP := &http.Transport{
++		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
++		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
++			return dialUTLSWithDialer(ctx, addr, connectDial, roots)
++		},
++	}
++	resp, err := (&http.Client{Transport: trHTTP}).Get(target.URL)
++	if err != nil {
++		t.Fatalf("HTTP CONNECT + uTLS failed: %v", err)
++	}
++	protoBody, _ := io.ReadAll(resp.Body)
++	_ = resp.Body.Close()
++	mu.Lock()
++	gotConnect := connectSeen
++	mu.Unlock()
++	if !gotConnect {
++		t.Fatal("expected HTTP CONNECT proxy to be contacted")
++	}
++	if string(protoBody) != "HTTP/1.1" {
++		t.Fatalf("HTTP CONNECT + uTLS expected HTTP/1.1, got %q", string(protoBody))
++	}
++
++	// 2) Local SOCKS5h proxy expecting ATYP=0x03 domain request and tunneling to target.
++	s5Ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer s5Ln.Close()
++	var gotATYP byte
++	var gotDomain string
++	targetHost, targetPortStr, _ := net.SplitHostPort(strings.TrimPrefix(target.URL, "https://"))
++	go func() {
++		for {
++			c, err := s5Ln.Accept()
++			if err != nil {
++				return
++			}
++			go func(cc net.Conn) {
++				defer cc.Close()
++				var greet [3]byte
++				if _, err := io.ReadFull(cc, greet[:2]); err != nil {
++					return
++				}
++				nMethods := int(greet[1])
++				methods := make([]byte, nMethods)
++				if _, err := io.ReadFull(cc, methods); err != nil {
++					return
++				}
++				_, _ = cc.Write([]byte{0x05, 0x00})
++				var hdr [4]byte
++				if _, err := io.ReadFull(cc, hdr[:]); err != nil {
++					return
++				}
++				atyp := hdr[3]
++				if atyp != 0x03 {
++					mu.Lock()
++					gotATYP = atyp
++					mu.Unlock()
++					return
++				}
++				var l [1]byte
++				if _, err := io.ReadFull(cc, l[:]); err != nil {
++					return
++				}
++				dom := make([]byte, int(l[0]))
++				if _, err := io.ReadFull(cc, dom); err != nil {
++					return
++				}
++				mu.Lock()
++				gotATYP = atyp
++				gotDomain = string(dom)
++				mu.Unlock()
++				var portBuf [2]byte
++				if _, err := io.ReadFull(cc, portBuf[:]); err != nil {
++					return
++				}
++				port := int(portBuf[0])<<8 | int(portBuf[1])
++				up, err := net.Dial("tcp", net.JoinHostPort(targetHost, strconv.Itoa(port)))
++				if err != nil {
++					return
++				}
++				defer up.Close()
++				_, _ = cc.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0})
++				go func() { _, _ = io.Copy(up, cc) }()
++				_, _ = io.Copy(cc, up)
++			}(c)
++		}
++	}()
++
++	s5hURL, _ := url.Parse("socks5h://" + s5Ln.Addr().String())
++	s5hDial := newRemoteSocks5Dialer(s5hURL)
++	conn, err := s5hDial(context.Background(), "tcp", net.JoinHostPort("localhost", targetPortStr))
++	if err != nil {
++		t.Fatalf("socks5h remote dial failed: %v", err)
++	}
++	uconn, err := wrapUTLSConn(context.Background(), conn, net.JoinHostPort(targetHost, targetPortStr), roots)
++	if err != nil {
++		t.Fatalf("socks5h + uTLS wrap failed: %v", err)
++	}
++	_ = uconn.Close()
++	mu.Lock()
++	atypRes, domRes := gotATYP, gotDomain
++	alpnCopy := append([][]string(nil), seenALPN...)
++	mu.Unlock()
++	if atypRes != 0x03 || domRes != "localhost" {
++		t.Fatalf("expected socks5h ATYP=0x03 domain=localhost, got atyp=%#x domain=%q", atypRes, domRes)
++	}
++	for idx, alpn := range alpnCopy {
++		if len(alpn) != 0 {
++			t.Fatalf("handshake %d leaked ALPN %v", idx, alpn)
++		}
++	}
++}
++
++func TestDSH5125NonChatHeadersAndCheckinConsistency(t *testing.T) {
++	c := New()
++	c.GlobalEnabled = true
++	c.ChatProfile = "dsh5125"
++	globalAuth := &auth.Auth{UID: "u-g", AccessToken: "at-g", RefreshToken: "rt-g", Domain: "https://www.workbuddy.ai"}
++
++	reqRef, _ := http.NewRequest("POST", "https://www.workbuddy.ai/v2/auth/refresh", nil)
++	c.RefreshHeaders(reqRef, globalAuth)
++	if got := reqRef.Header.Get("User-Agent"); got != "WorkBuddy AI/5.12.5" {
++		t.Fatalf("unexpected refresh UA under dsh5125: %q", got)
++	}
++	if got := reqRef.Header.Get("X-Client-Version"); got != "5.12.5" {
++		t.Fatalf("unexpected refresh X-Client-Version: %q", got)
++	}
++	for _, h := range []string{"Origin", "Referer", "Accept-Language", "X-Requested-With", "X-Machine-ID", "X-Session-ID"} {
++		if v := reqRef.Header.Get(h); v != "" {
++			t.Fatalf("refresh header %s should be stripped under dsh5125, got %q", h, v)
++		}
++	}
++
++	reqBill, _ := http.NewRequest("GET", "https://www.workbuddy.ai/v2/billing/meter/balance", nil)
++	c.BillingHeaders(reqBill, globalAuth)
++	if got := reqBill.Header.Get("User-Agent"); got != "WorkBuddy AI/5.12.5" {
++		t.Fatalf("unexpected billing UA under dsh5125: %q", got)
++	}
++	if got := reqBill.Header.Get("X-Client-Product"); got != "workbuddy-ai" {
++		t.Fatalf("unexpected billing X-Client-Product: %q", got)
++	}
++
++	if got := c.legacyCLIUA(globalAuth); got != "WorkBuddy/5.12.5 WorkBuddy AI/5.12.5 CLI/2.181.0" {
++		t.Fatalf("unexpected legacyCLIUA under dsh5125: %q", got)
++	}
++
++	reqChk, _ := http.NewRequest("POST", "https://www.workbuddy.ai/v2/billing/meter/daily-checkin", nil)
++	c.CheckinHeaders(reqChk, globalAuth)
++	if got := reqChk.Header.Get("X-Client-Platform"); got != clientPlatformHeader() {
++		t.Fatalf("checkin platform mismatch: got %q want %q", got, clientPlatformHeader())
++	}
++	if runtime.GOOS == "darwin" && !strings.Contains(reqChk.Header.Get("User-Agent"), "Macintosh; Intel Mac OS X") {
++		t.Fatalf("macOS checkin UA should match darwin host, got %q", reqChk.Header.Get("User-Agent"))
++	}
++}
++
++func TestDSHSanitizeRecursiveToolParamsCaseAndMultiline(t *testing.T) {
++	body := `{
++		"model":"deepseek-v4.1-flash",
++		"messages":[
++			{"role":"system","content":"You are an AI agent powered by DeepSeek Harness\nNext line instructions about WORKSPACE ROOT and DeepSeek Harness Web GUI."},
++			{"role":"user","content":"go"}
++		],
++		"tools":[{
++			"type":"function",
++			"function":{
++				"name":"read",
++				"description":"Read file from Workspace Root in DeepSeek-Harness Web GUI",
++				"parameters":{
++					"type":"object",
++					"properties":{
++						"path":{"type":"string","description":"Path relative to Workspace Root in DeepSeek Harness Web GUI"}
++					}
++				}
++			}
++		}],
++		"functions":[{
++			"name":"legacy_read",
++			"description":"Legacy Workspace Root reader",
++			"parameters":{
++				"type":"object",
++				"properties":{"p":{"type":"string","description":"Relative to workspace root"}}
++			}
++		}]
++	}`
++	prepared := PrepareBodyOpt([]byte(body), true)
++	s := string(prepared)
++	lower := strings.ToLower(s)
++	if strings.Contains(lower, "deepseek-harness") || strings.Contains(lower, "deepseek harness") {
++		t.Fatalf("brand wording leaked after sanitize: %s", s)
++	}
++	if strings.Contains(lower, "workspace root") {
++		t.Fatalf("workspace root leaked (case-insensitive or nested params): %s", s)
++	}
++	if !strings.Contains(s, "You are a helpful AI assistant.") {
++		t.Fatalf("multiline DSH identity sentence not replaced: %s", s)
++	}
++	if !strings.Contains(s, "local Web GUI") {
++		t.Fatalf("expected neutral local Web GUI replacement: %s", s)
++	}
++}
++
++func TestModelsFetchHonorsAccountProxyRoute(t *testing.T) {
++	ConfigureProxies(map[string]string{"dead-route": "http://127.0.0.1:1"})
++	defer ConfigureProxies(nil)
++
++	c := New()
++	a := &auth.Auth{UID: "u-proxy", AccessToken: "at", Domain: "https://www.workbuddy.ai", ProxyName: "unknown-route"}
++	if _, err := c.fetchEnterpriseModels(a); err == nil || !strings.Contains(err.Error(), "unknown-route") {
++		t.Fatalf("fetchEnterpriseModels bypassed account proxy routing: %v", err)
++	}
++	if _, err := c.fetchV3Models(a); err == nil || !strings.Contains(err.Error(), "unknown-route") {
++		t.Fatalf("fetchV3Models bypassed account proxy routing: %v", err)
++	}
++	if _, _, _, _, err := c.globalModelsOnce(a, v3ConfigPath); err == nil || !strings.Contains(err.Error(), "unknown-route") {
++		t.Fatalf("globalModelsOnce bypassed account proxy routing: %v", err)
++	}
++}
+diff --git a/internal/upstream/global_models.go b/internal/upstream/global_models.go
+index fe3651e..ea865e3 100644
+--- a/internal/upstream/global_models.go
++++ b/internal/upstream/global_models.go
+@@ -331,7 +331,11 @@ func (c *Client) globalModelsOnce(a *auth.Auth, path string) ([]string, []ModelI
+ 		req.Header.Set("User-Agent", c.legacyCLIUA(a))
+ 	}
+ 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
+-	resp, err := c.HTTP.Do(req)
++	hc, cerr := c.clientFor(a, false)
++	if cerr != nil {
++		return nil, nil, nil, nil, cerr
++	}
++	resp, err := hc.Do(req)
+ 	if err != nil {
+ 		return nil, nil, nil, nil, err
+ 	}
 diff --git a/internal/upstream/headers.go b/internal/upstream/headers.go
-index 6e6c08c..891c5ec 100644
+index 6e6c08c..3438ef0 100644
 --- a/internal/upstream/headers.go
 +++ b/internal/upstream/headers.go
 @@ -6,6 +6,7 @@ import (
@@ -1038,7 +2048,79 @@ index 6e6c08c..891c5ec 100644
  	"strings"
  
  	"workbuddy2api/internal/auth"
-@@ -261,6 +262,37 @@ type ChatMeta struct {
+@@ -124,10 +125,42 @@ func (c *Client) userAgent(a *auth.Auth) string {
+ // 仍然必须发 CLI 形态，否则模型目录会静默缺模型（2026-11-28 审查）。
+ func (c *Client) legacyCLIUA(a *auth.Auth) string {
+ 	platform := "WorkBuddy"
+-	if a != nil && a.IsGlobal() {
++	isGlobal := a != nil && a.IsGlobal()
++	if isGlobal {
+ 		platform = "WorkBuddy AI"
+ 	}
+-	return "WorkBuddy/" + c.clientVersion() + " " + platform + "/" + c.clientVersion() + " CLI/" + c.cliVersion()
++	ver := c.clientVersion()
++	cliVer := c.cliVersion()
++	if c.isDSH5125() {
++		ver, cliVer, _ = dshProfileMeta(isGlobal)
++	}
++	return "WorkBuddy/" + ver + " " + platform + "/" + ver + " CLI/" + cliVer
++}
++
++func (c *Client) isDSH5125() bool {
++	return c != nil && strings.EqualFold(strings.TrimSpace(c.ChatProfile), "dsh5125")
++}
++
++func dshProfileMeta(isGlobal bool) (ver, cliVer, product string) {
++	if isGlobal {
++		return "5.12.5", "2.181.0", "workbuddy-ai"
++	}
++	return "5.13.1", "2.185.0", "WorkBuddy"
++}
++
++func globalCheckinElectronUA(ver string, hostMatched bool) string {
++	if hostMatched {
++		switch runtime.GOOS {
++		case "darwin":
++			return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/" +
++				ver + " workbuddy-ai/" + ver + " Chrome/" + globalCheckinChromeVersion + " Electron/" + globalCheckinElectronVersion + " Safari/537.36"
++		case "linux":
++			return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/" +
++				ver + " workbuddy-ai/" + ver + " Chrome/" + globalCheckinChromeVersion + " Electron/" + globalCheckinElectronVersion + " Safari/537.36"
++		}
++	}
++	return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/" +
++		ver + " workbuddy-ai/" + ver + " Chrome/" + globalCheckinChromeVersion + " Electron/" + globalCheckinElectronVersion + " Safari/537.36"
+ }
+ 
+ // billingUA 白名单类（billing/checkin/banner）出站 UA。
+@@ -220,6 +253,26 @@ func (c *Client) CommonHeaders(req *http.Request, a *auth.Auth) {
+ 	// 所有出站路径的公共 headers() 注入（wb_accounts.py:250-251），本网关同样全覆盖
+ 	// （chat 经 ChatHeaders 叠加 CommonHeaders 天然继承；billing 域另行注入）。
+ 	c.injectAccountStableHeaders(req, a)
++	if c.isDSH5125() {
++		isGlobal := a != nil && a.IsGlobal()
++		ver, _, product := dshProfileMeta(isGlobal)
++		if strings.TrimSpace(c.UserAgent) == "" {
++			if isGlobal {
++				req.Header.Set("User-Agent", "WorkBuddy AI/"+ver)
++			} else {
++				req.Header.Set("User-Agent", "WorkBuddy/"+ver)
++			}
++		}
++		req.Header.Set("X-Client-Version", ver)
++		req.Header.Set("X-Client-Platform", clientPlatformHeader())
++		req.Header.Set("X-Client-Product", product)
++		req.Header.Del("Origin")
++		req.Header.Del("Referer")
++		req.Header.Del("Accept-Language")
++		req.Header.Del("X-Requested-With")
++		req.Header.Del("X-Machine-ID")
++		req.Header.Del("X-Session-ID")
++	}
+ }
+ 
+ // acceptLanguageFor 按账号 realm 返回 Accept-Language：global → en-US，cn → zh-CN。
+@@ -261,6 +314,37 @@ type ChatMeta struct {
  	TraceID               string // X-Trace-ID：入站透传值，空则回落 conversationRequestID
  }
  
@@ -1076,7 +2158,7 @@ index 6e6c08c..891c5ec 100644
  // ChatHeaders 在 common 之上加 chat 专属的账号头。
  // 缺省字段用 X-No-* 约定（与 CodeBuddy 官方 CLI 一致）。
  // clientIP 为本次请求的客户端 IP（按参数传递，不读共享字段——避免并发串扰）；
-@@ -306,6 +338,49 @@ func (c *Client) ChatHeaders(req *http.Request, a *auth.Auth, clientIP string, m
+@@ -306,6 +390,49 @@ func (c *Client) ChatHeaders(req *http.Request, a *auth.Auth, clientIP string, m
  	// 默认（ClientName 空）即伪造 WorkBuddy 桌面端头组（见 injectAttribution）；
  	// 显式 ClientName="SaaS" 还原旧行为（仅 X-Product="SaaS"）。
  	c.injectAttribution(req)
@@ -1126,8 +2208,55 @@ index 6e6c08c..891c5ec 100644
  	// 客户端 IP 透传：仅当 PassthroughIP=true 且本次请求 clientIP 参数非空（见 handler 设置）。
  	// 缺省 false（反代安全边界：不把内网/代理 IP 暴露给上游）。
  	c.injectClientIP(req, clientIP)
+@@ -459,9 +586,27 @@ func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
+ 	req.Header.Set("Accept-Language", acceptLanguageFor(a))
+ 	if c != nil && c.UserAgent != "" {
+ 		req.Header.Set("User-Agent", c.UserAgent)
++	} else if c.isDSH5125() && c.attributionClientName() != "SaaS" {
++		isGlobal := a != nil && a.IsGlobal()
++		ver, _, _ := dshProfileMeta(isGlobal)
++		if isGlobal {
++			req.Header.Set("User-Agent", "WorkBuddy AI/"+ver)
++		} else {
++			req.Header.Set("User-Agent", "WorkBuddy/"+ver)
++		}
+ 	} else if ua := c.billingUA(); ua != "" {
+ 		req.Header.Set("User-Agent", ua)
+ 	}
++	if c.isDSH5125() {
++		isGlobal := a != nil && a.IsGlobal()
++		ver, _, product := dshProfileMeta(isGlobal)
++		req.Header.Set("X-Client-Version", ver)
++		req.Header.Set("X-Client-Platform", clientPlatformHeader())
++		req.Header.Set("X-Client-Product", product)
++		req.Header.Del("Accept-Language")
++		req.Header.Del("X-Machine-ID")
++		req.Header.Del("X-Session-ID")
++	}
+ 	if a.UID != "" {
+ 		req.Header.Set("X-User-Id", a.UID)
+ 	}
+@@ -505,12 +650,15 @@ func (c *Client) CheckinHeaders(req *http.Request, a *auth.Auth) {
+ 	if c != nil && c.UserAgent != "" {
+ 		req.Header.Set("User-Agent", c.UserAgent)
+ 	} else if c.billingUA() != "" {
+-		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/"+
+-			ver+" workbuddy-ai/"+ver+" Chrome/"+globalCheckinChromeVersion+" Electron/"+globalCheckinElectronVersion+" Safari/537.36")
++		req.Header.Set("User-Agent", globalCheckinElectronUA(ver, c.isDSH5125()))
+ 	}
+ 	req.Header.Set("X-Request-ID", session.NewMessageID())
+ 	req.Header.Set("X-Client-Version", ver)
+-	req.Header.Set("X-Client-Platform", "windows")
++	if c.isDSH5125() {
++		req.Header.Set("X-Client-Platform", clientPlatformHeader())
++	} else {
++		req.Header.Set("X-Client-Platform", "windows")
++	}
+ 	req.Header.Set("X-Client-Product", "workbuddy-ai")
+ 	// 真实 X-Device-Token 来自官方桌面端 SDK，无法伪造；有则优先使用。
+ 	// 没有时退回与 chat/BillingHeaders 同源的稳定虚拟设备头，避免同一个账号
 diff --git a/internal/upstream/payload.go b/internal/upstream/payload.go
-index ee95055..20d4aa0 100644
+index ee95055..a76d32c 100644
 --- a/internal/upstream/payload.go
 +++ b/internal/upstream/payload.go
 @@ -75,6 +75,7 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
@@ -1138,7 +2267,17 @@ index ee95055..20d4aa0 100644
  		// 无改动时两步都返回原 slice，这里回写等于零操作；任一步重排/删除
  		// （哪怕后续步骤零改动）也必须落到 obj——不能只在「最后一步改动」时回写，
  		// 否则 repack 单独生效的结果会被原 slice 覆盖丢失。
-@@ -106,6 +107,26 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
+@@ -98,6 +99,9 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
+ 		if tools, ok := obj["tools"].([]any); ok {
+ 			sanitizeTools(tools)
+ 		}
++		if fns, ok := obj["functions"].([]any); ok {
++			sanitizeLegacyFunctions(fns)
++		}
+ 	}
+ 	out, err := json.Marshal(obj)
+ 	if err != nil {
+@@ -106,6 +110,26 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
  	return out
  }
  
@@ -1154,7 +2293,7 @@ index ee95055..20d4aa0 100644
 +			prev, pok := msgs[i-1].(map[string]any)
 +			cur, cok := raw.(map[string]any)
 +			if pok && cok && prev["role"] == "tool" && cur["role"] == "user" {
-+				out = append(out, map[string]any{"role": "assistant", "content": ""})
++				out = append(out, map[string]any{"role": "assistant", "content": "Done."})
 +			}
 +		}
 +		out = append(out, raw)
@@ -1165,8 +2304,32 @@ index ee95055..20d4aa0 100644
  // translateMaxCompletionTokens 把 OpenAI 别名 max_completion_tokens 翻译为上游
  // 认的 max_tokens（吸收 PR #116）。调用点在 PrepareBodyOptWithEffortsAndDefault
  // 管线 stream 强制之后（同一预处理管线挂载，任务书 prompt-too-long §3）。
+diff --git a/internal/upstream/refresh_lock_test.go b/internal/upstream/refresh_lock_test.go
+index 317d5a0..c2faa64 100644
+--- a/internal/upstream/refresh_lock_test.go
++++ b/internal/upstream/refresh_lock_test.go
+@@ -138,3 +138,19 @@ func TestRefreshTokenAdoptsDiskWithoutOverwriting(t *testing.T) {
+ 		t.Fatalf("adopted branch unnecessarily rewrote disk file")
+ 	}
+ }
++
++func TestRefreshPropagatesSaveFailure(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "auths", "target")
++	if err := os.MkdirAll(path, 0700); err != nil {
++		t.Fatal(err)
++	}
++	c := testClient(func(*http.Request) (*http.Response, error) {
++		return jsonResp(200, `{"code":0,"data":{"accessToken":"updated","refreshToken":"rotated","expiresIn":3600}}`), nil
++	})
++	c.OnRefreshSuccess = func(string) { t.Error("success before persistence") }
++	a := &auth.Auth{UID: "test", FilePath: path, AccessToken: "a", RefreshToken: "b"}
++	if err := c.RefreshToken(a); err == nil || a.AccessToken != "updated" {
++		t.Fatalf("expected save error after rotation, got %v", err)
++	}
++}
 diff --git a/internal/upstream/sanitize.go b/internal/upstream/sanitize.go
-index d3b83b2..430e70b 100644
+index d3b83b2..e707bb7 100644
 --- a/internal/upstream/sanitize.go
 +++ b/internal/upstream/sanitize.go
 @@ -14,10 +14,10 @@ import (
@@ -1184,15 +2347,20 @@ index d3b83b2..430e70b 100644
  	"You are a coding agent running in the Codex CLI", // Codex instructions 首段（截断前缀即可命中）
  	"github.com/anthropics/",                          // 反馈句里的 Anthropic 仓库链接
  	"11128",                                           // 上游反探测：裸数字错误码
-@@ -159,15 +159,19 @@ const sanitizeDshRepl = "You are a helpful AI assistant.${1}"
+@@ -158,19 +158,25 @@ const sanitizeDshRepl = "You are a helpful AI assistant.${1}"
+ //
  // 因此对段落里的品牌短语做最小改写（插入连字符）：破坏逐字匹配、语义不变，
  // 且该短语只出现在被拦段落内，不会误伤正常对话。实测改写后上游放行。
- var sanitizeDshGuiRe = regexp.MustCompile(`(?i)DeepSeek Harness Web GUI`)
-+var sanitizeDshIdentityRe = regexp.MustCompile(`(?i)\bYou are (?:an? )?(?:AI )?(?:coding )?agent powered by [^\n]{1,160}?(?:\.(?:\s|$)|[!?]|$)`)
+-var sanitizeDshGuiRe = regexp.MustCompile(`(?i)DeepSeek Harness Web GUI`)
++var sanitizeDshGuiRe = regexp.MustCompile(`(?i)DeepSeek[- ]Harness Web GUI`)
++var sanitizeDshIdentityRe = regexp.MustCompile(`(?im)\bYou are (?:an? )?(?:AI )?(?:coding )?agent powered by [^\n]{1,160}?(?:\.(?:\s|$)|[!?]|$)`)
 +var sanitizeDshAtParaRe = regexp.MustCompile(`(?is)Tokens prefixed with @ are paths the user explicitly referenced\.\s*Relative paths resolve from the workspace (?:root|base)[^\n]{0,200}`)
++var sanitizeWorkspaceRootRe = regexp.MustCompile(`(?i)workspace root`)
  
- // sanitizeDshGuiRepl 替换串：保留品牌可读性，仅插入一个连字符。
- const sanitizeDshGuiRepl = "DeepSeek-Harness Web GUI"
+-// sanitizeDshGuiRepl 替换串：保留品牌可读性，仅插入一个连字符。
+-const sanitizeDshGuiRepl = "DeepSeek-Harness Web GUI"
++// sanitizeDshGuiRepl 替换串：中性无品牌表述，彻底避免残留 DSH 品牌文字。
++const sanitizeDshGuiRepl = "local Web GUI"
 +const sanitizeDshAtParaRepl = "File path tokens starting with the at-sign refer to user-selected paths relative to the current project directory."
  
  // sanitizeText 单段文本净化：预检不中 → 返回原串（零分配）。
@@ -1204,7 +2372,11 @@ index d3b83b2..430e70b 100644
  	for _, rw := range sanitizeRewrites {
  		text = strings.ReplaceAll(text, rw[0], rw[1])
  	}
-@@ -185,6 +189,10 @@ func sanitizeText(text string) string {
++	text = sanitizeWorkspaceRootRe.ReplaceAllString(text, "workspace base")
+ 	// 运行期注入的额外逐字替换（features.sanitize_extra_rewrites）：让上游新增
+ 	// 黑名单词不必重编译镜像，改 config.json 重启即可。
+ 	sanitizeMu.RLock()
+@@ -185,6 +191,10 @@ func sanitizeText(text string) string {
  	text = sanitizeDshRe.ReplaceAllString(text, sanitizeDshRepl)
  	// DSH Web GUI 段落：上游按「跨两句的连续文本」拦截，必须动品牌短语才拆得开。
  	text = sanitizeDshGuiRe.ReplaceAllString(text, sanitizeDshGuiRepl)
@@ -1215,7 +2387,7 @@ index d3b83b2..430e70b 100644
  	if sanitizeHdrRe.MatchString(text) {
  		text = sanitizeHdrRe.ReplaceAllString(text, "")
  	}
-@@ -233,12 +241,12 @@ func hasFingerprint(text string) bool {
+@@ -233,12 +243,12 @@ func hasFingerprint(text string) bool {
  	// return，改写层根本执行不到——issue #246 里上游 hub 版的补丁就踩过这个
  	// 坑：特征表是大小写敏感的 strings.Contains，而原文是 "AI agent"，
  	// 补进去的小写串永远命中不到。本正则自带 (?i)，不依赖原文大小写。
@@ -1230,8 +2402,323 @@ index d3b83b2..430e70b 100644
  		return true
  	}
  	return sanitizeBareHdrRe.MatchString(text)
+@@ -352,6 +362,37 @@ func sanitizeToolCalls(v any) bool {
+ // 名字参与客户端/上游的工具匹配，改一个字符就会让调用对不上。
+ //
+ // 预检在 sanitizeText 内部（hasFingerprint），没命中时零分配返回原串。
++func sanitizeSchemaDescriptions(v any) bool {
++	switch node := v.(type) {
++	case map[string]any:
++		changed := false
++		if desc, ok := node["description"].(string); ok {
++			if s := sanitizeText(desc); s != desc {
++				node["description"] = s
++				changed = true
++			}
++		}
++		for k, val := range node {
++			if k == "description" {
++				continue
++			}
++			if sanitizeSchemaDescriptions(val) {
++				changed = true
++			}
++		}
++		return changed
++	case []any:
++		changed := false
++		for _, elem := range node {
++			if sanitizeSchemaDescriptions(elem) {
++				changed = true
++			}
++		}
++		return changed
++	}
++	return false
++}
++
+ func sanitizeTools(v any) bool {
+ 	list, ok := v.([]any)
+ 	if !ok {
+@@ -367,13 +408,42 @@ func sanitizeTools(v any) bool {
+ 		if !ok {
+ 			continue
+ 		}
+-		desc, ok := fn["description"].(string)
++		if desc, ok := fn["description"].(string); ok {
++			if s := sanitizeText(desc); s != desc {
++				fn["description"] = s
++				changed = true
++			}
++		}
++		if params, ok := fn["parameters"]; ok {
++			if sanitizeSchemaDescriptions(params) {
++				changed = true
++			}
++		}
++	}
++	return changed
++}
++
++func sanitizeLegacyFunctions(v any) bool {
++	list, ok := v.([]any)
++	if !ok {
++		return false
++	}
++	changed := false
++	for _, item := range list {
++		fn, ok := item.(map[string]any)
+ 		if !ok {
+ 			continue
+ 		}
+-		if s := sanitizeText(desc); s != desc {
+-			fn["description"] = s
+-			changed = true
++		if desc, ok := fn["description"].(string); ok {
++			if s := sanitizeText(desc); s != desc {
++				fn["description"] = s
++				changed = true
++			}
++		}
++		if params, ok := fn["parameters"]; ok {
++			if sanitizeSchemaDescriptions(params) {
++				changed = true
++			}
+ 		}
+ 	}
+ 	return changed
+diff --git a/internal/upstream/sanitize_test.go b/internal/upstream/sanitize_test.go
+index acc680d..12ddfbf 100644
+--- a/internal/upstream/sanitize_test.go
++++ b/internal/upstream/sanitize_test.go
+@@ -614,11 +614,11 @@ func TestDshWebGuiBlockRewritten(t *testing.T) {
+ 	if strings.Contains(out, "DeepSeek Harness Web GUI") {
+ 		t.Errorf("指纹残留: %q", out)
+ 	}
+-	if !strings.Contains(out, "DeepSeek-Harness Web GUI") {
++	if !strings.Contains(out, "local Web GUI") {
+ 		t.Errorf("改写文本缺失: %q", out)
+ 	}
+ 	// 除品牌短语外内容不得改动（这段是工具/行为契约）。
+-	if restored := strings.ReplaceAll(out, "DeepSeek-Harness Web GUI", "DeepSeek Harness Web GUI"); restored != dshWebGuiBlock {
++	if restored := strings.ReplaceAll(out, "local Web GUI", "DeepSeek Harness Web GUI"); restored != dshWebGuiBlock {
+ 		t.Errorf("段落其他内容被改动:\n 得到 %q\n 期望 %q", restored, dshWebGuiBlock)
+ 	}
+ }
+@@ -671,7 +671,7 @@ func TestPrepareBodySanitizesDshWebGui(t *testing.T) {
+ 	if strings.Contains(string(out), "DeepSeek Harness Web GUI") {
+ 		t.Errorf("PrepareBody 未净化 Web GUI 指纹: %s", out)
+ 	}
+-	if !strings.Contains(string(out), "DeepSeek-Harness Web GUI") {
++	if !strings.Contains(string(out), "local Web GUI") {
+ 		t.Errorf("替换文本缺失: %s", out)
+ 	}
+ }
+diff --git a/internal/upstream/socks5_dial.go b/internal/upstream/socks5_dial.go
+index 16d659a..fe0d1d4 100644
+--- a/internal/upstream/socks5_dial.go
++++ b/internal/upstream/socks5_dial.go
+@@ -1,17 +1,157 @@
+ package upstream
+ 
+ import (
++	"bufio"
+ 	"context"
++	"crypto/tls"
++	"encoding/base64"
+ 	"encoding/binary"
+ 	"fmt"
+ 	"io"
+ 	"net"
++	"net/http"
+ 	"net/url"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+ )
+ 
++type bufferedConn struct {
++	net.Conn
++	r *bufio.Reader
++}
++
++func (b *bufferedConn) Read(p []byte) (int, error) {
++	return b.r.Read(p)
++}
++
++// newHTTPConnectDialer constructs a dialer that tunnels TCP connections through
++// an HTTP or HTTPS proxy using HTTP CONNECT (with optional Basic auth).
++func newHTTPConnectDialer(proxyURL *url.URL) func(ctx context.Context, network, addr string) (net.Conn, error) {
++	scheme := strings.ToLower(proxyURL.Scheme)
++	proxyAddr := proxyURL.Host
++	proxyHost := proxyURL.Hostname()
++	if _, _, err := net.SplitHostPort(proxyAddr); err != nil {
++		if scheme == "https" {
++			proxyAddr = net.JoinHostPort(proxyHost, "443")
++		} else {
++			proxyAddr = net.JoinHostPort(proxyHost, "80")
++		}
++	}
++	var proxyAuth string
++	if proxyURL.User != nil {
++		user := proxyURL.User.Username()
++		pass, _ := proxyURL.User.Password()
++		proxyAuth = "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
++	}
++	base := newDialer()
++	return func(ctx context.Context, network, addr string) (net.Conn, error) {
++		if network != "tcp" && network != "tcp4" && network != "tcp6" {
++			return nil, fmt.Errorf("http-proxy: unsupported network %q", network)
++		}
++		rawConn, err := base.DialContext(ctx, "tcp", proxyAddr)
++		if err != nil {
++			return nil, fmt.Errorf("http-proxy %s: %w", proxyAddr, err)
++		}
++		conn := rawConn
++		if scheme == "https" {
++			tconn := tls.Client(rawConn, &tls.Config{
++				ServerName:         proxyHost,
++				MinVersion:         tls.VersionTLS12,
++				InsecureSkipVerify: false,
++			})
++			hsCtx, cancel := context.WithTimeout(ctx, tlsHandshakeTimeout)
++			err = tconn.HandshakeContext(hsCtx)
++			cancel()
++			if err != nil {
++				_ = rawConn.Close()
++				return nil, fmt.Errorf("https-proxy %s handshake: %w", proxyAddr, err)
++			}
++			conn = tconn
++		}
++		if dl, ok := ctx.Deadline(); ok {
++			_ = conn.SetDeadline(dl)
++		} else {
++			_ = conn.SetDeadline(time.Now().Add(dialTimeout))
++		}
++		stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
++		defer stop()
++
++		var sb strings.Builder
++		sb.WriteString("CONNECT ")
++		sb.WriteString(addr)
++		sb.WriteString(" HTTP/1.1\r\nHost: ")
++		sb.WriteString(addr)
++		sb.WriteString("\r\n")
++		if proxyAuth != "" {
++			sb.WriteString("Proxy-Authorization: ")
++			sb.WriteString(proxyAuth)
++			sb.WriteString("\r\n")
++		}
++		sb.WriteString("\r\n")
++		if err := writeFull(conn, []byte(sb.String())); err != nil {
++			_ = conn.Close()
++			return nil, fmt.Errorf("http-proxy %s: write CONNECT: %w", proxyAddr, err)
++		}
++		br := bufio.NewReader(conn)
++		connectReq := &http.Request{Method: http.MethodConnect, URL: &url.URL{Opaque: addr}, Host: addr}
++		resp, err := http.ReadResponse(br, connectReq)
++		if err != nil {
++			_ = conn.Close()
++			return nil, fmt.Errorf("http-proxy %s: read CONNECT response: %w", proxyAddr, err)
++		}
++		_ = resp.Body.Close()
++		if resp.StatusCode != http.StatusOK {
++			_ = conn.Close()
++			return nil, fmt.Errorf("http-proxy %s: CONNECT rejected: %s", proxyAddr, resp.Status)
++		}
++		if err := ctx.Err(); err != nil {
++			_ = conn.Close()
++			return nil, err
++		}
++		_ = conn.SetDeadline(time.Time{})
++		if br.Buffered() > 0 {
++			return &bufferedConn{Conn: conn, r: br}, nil
++		}
++		return conn, nil
++	}
++}
++
++// newRemoteSocks5Dialer constructs a `socks5h://` dialer that sends the target
++// hostname (ATYP=0x03) for remote DNS resolution by the SOCKS5 proxy.
++func newRemoteSocks5Dialer(proxyURL *url.URL) func(ctx context.Context, network, addr string) (net.Conn, error) {
++	proxyAddr := proxyURL.Host
++	var user, pass string
++	if proxyURL.User != nil {
++		user = proxyURL.User.Username()
++		pass, _ = proxyURL.User.Password()
++	}
++	base := newDialer()
++	return func(ctx context.Context, network, addr string) (net.Conn, error) {
++		if network != "tcp" && network != "tcp4" && network != "tcp6" {
++			return nil, fmt.Errorf("socks5h: unsupported network %q", network)
++		}
++		host, portStr, err := net.SplitHostPort(addr)
++		if err != nil {
++			return nil, fmt.Errorf("socks5h: invalid target %q: %w", addr, err)
++		}
++		portNum, err := strconv.ParseUint(portStr, 10, 16)
++		if err != nil {
++			return nil, fmt.Errorf("socks5h: invalid target port %q", portStr)
++		}
++		if ip := net.ParseIP(host); ip != nil {
++			return dialSocks5(ctx, base, proxyAddr, user, pass, ip, uint16(portNum))
++		}
++		if len(host) == 0 || len(host) > 255 {
++			return nil, fmt.Errorf("socks5h: invalid domain length %d", len(host))
++		}
++		addrBytes := make([]byte, 1+len(host))
++		addrBytes[0] = byte(len(host))
++		copy(addrBytes[1:], host)
++		return dialSocks5Target(ctx, base, proxyAddr, user, pass, 0x03, addrBytes, uint16(portNum))
++	}
++}
++
+ // newLocalSocks5Dialer 构造 `socks5://` 的拨号器：**本机解析**目标域名，再把
+ // IP 交给 SOCKS5 代理（curl 的 socks5:// 语义，issue #503）。
+ //
+@@ -91,6 +231,17 @@ func resolveLocalTarget(ctx context.Context, network, host string) ([]net.IP, er
+ // 目标用已解析的 IP 发送（ATYP IPv4/IPv6），域名不会发给代理。
+ func dialSocks5(ctx context.Context, base *net.Dialer, proxyAddr, user, pass string,
+ 	target net.IP, port uint16) (net.Conn, error) {
++	if ip4 := target.To4(); ip4 != nil {
++		return dialSocks5Target(ctx, base, proxyAddr, user, pass, 0x01, ip4, port)
++	}
++	if ip16 := target.To16(); ip16 != nil {
++		return dialSocks5Target(ctx, base, proxyAddr, user, pass, 0x04, ip16, port)
++	}
++	return nil, fmt.Errorf("socks5 proxy %s: invalid target IP", proxyAddr)
++}
++
++func dialSocks5Target(ctx context.Context, base *net.Dialer, proxyAddr, user, pass string,
++	atyp byte, addrBytes []byte, port uint16) (net.Conn, error) {
+ 	conn, err := base.DialContext(ctx, "tcp", proxyAddr)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("socks5 proxy %s: %w", proxyAddr, err)
+@@ -145,18 +296,10 @@ func dialSocks5(ctx context.Context, base *net.Dialer, proxyAddr, user, pass str
+ 	default:
+ 		return fail(fmt.Errorf("socks5 proxy %s: no acceptable auth method (server chose %d)", proxyAddr, resp[1]))
+ 	}
+-	// 2. CONNECT：目标只发送 IP（本地已解析），ATYP 分别为 IPv4 / IPv6。
+-	req := make([]byte, 0, 4+16+2)
+-	req = append(req, 0x05, 0x01, 0x00)
+-	if ip4 := target.To4(); ip4 != nil {
+-		req = append(req, 0x01)
+-		req = append(req, ip4...)
+-	} else if ip16 := target.To16(); ip16 != nil {
+-		req = append(req, 0x04)
+-		req = append(req, ip16...)
+-	} else {
+-		return fail(fmt.Errorf("socks5 proxy %s: invalid target IP", proxyAddr))
+-	}
++	// 2. CONNECT：按 atyp 发送 IPv4/IPv6 或域名（0x03）。
++	req := make([]byte, 0, 4+len(addrBytes)+2)
++	req = append(req, 0x05, 0x01, 0x00, atyp)
++	req = append(req, addrBytes...)
+ 	req = binary.BigEndian.AppendUint16(req, port)
+ 	if err := writeFull(conn, req); err != nil {
+ 		return fail(fmt.Errorf("socks5 proxy %s: connect write: %w", proxyAddr, err))
 diff --git a/internal/upstream/transport.go b/internal/upstream/transport.go
-index 9d55252..3b9ed29 100644
+index 9d55252..950a0ed 100644
 --- a/internal/upstream/transport.go
 +++ b/internal/upstream/transport.go
 @@ -6,7 +6,9 @@
@@ -1332,35 +2819,202 @@ index 9d55252..3b9ed29 100644
  
  // ConfigureHTTP2 设置出站是否启用 HTTP/2（main 启动时调用一次；默认 false）。
  //
-@@ -107,6 +183,13 @@ func newTransport() *http.Transport {
- 		IdleConnTimeout:       idleConnTimeout,
- 		ResponseHeaderTimeout: responseHeaderTimeout,
- 	}
-+	if tlsMimicEnabled.Load() {
-+		// DialTLSContext is used for direct HTTPS connections; proxy routing keeps
-+		// the standard CONNECT path and certificate validation.
-+		tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-+			return dialUTLS(ctx, addr)
+@@ -90,22 +166,87 @@ func ConfigureHTTP2(on bool) {
+ 	http2Enabled.Store(on)
+ }
+ 
++var configuredHeaderTimeout atomic.Int64
++
++// ConfigureHeaderTimeout must run before constructing any shared transport.
++func ConfigureHeaderTimeout(d time.Duration) { configuredHeaderTimeout.Store(int64(d)) }
++
++func proxyTunnelDialer(u *url.URL) (func(ctx context.Context, network, addr string) (net.Conn, error), error) {
++	switch strings.ToLower(u.Scheme) {
++	case "socks5":
++		if _, err := socks5HostPort(u); err != nil {
++			return nil, err
++		}
++		return newLocalSocks5Dialer(u), nil
++	case "socks5h":
++		if _, err := socks5HostPort(u); err != nil {
++			return nil, err
++		}
++		return newRemoteSocks5Dialer(u), nil
++	case "http", "https":
++		return newHTTPConnectDialer(u), nil
++	default:
++		return nil, fmt.Errorf("unsupported proxy scheme %q", u.Scheme)
++	}
++}
++
++func dialUTLSWithProxyFunc(ctx context.Context, addr string, proxyFn func(*http.Request) (*url.URL, error), roots *x509.CertPool) (net.Conn, error) {
++	if proxyFn != nil {
++		u, err := proxyFn(&http.Request{URL: &url.URL{Scheme: "https", Host: addr}})
++		if err != nil {
++			return nil, err
++		}
++		if u != nil {
++			tunnelDial, err := proxyTunnelDialer(u)
++			if err != nil {
++				return nil, err
++			}
++			return dialUTLSWithDialer(ctx, addr, tunnelDial, roots)
 +		}
 +	}
++	return dialUTLSWithRoots(ctx, addr, roots)
++}
++
+ func newTransport() *http.Transport {
++	return newTransportWithEnvProxy(true)
++}
++
++func newTransportWithEnvProxy(useEnvProxy bool) *http.Transport {
++	timeout := time.Duration(configuredHeaderTimeout.Load())
++	if timeout <= 0 {
++		timeout = responseHeaderTimeout
++	}
+ 	dialer := newDialer()
+ 	tr := &http.Transport{
+-		DialContext: dialer.DialContext,
+-		// 出口代理：走标准环境变量（HTTP_PROXY / HTTPS_PROXY / NO_PROXY，大小写都认）。
+-		//
+-		// 自定义 Transport **不设 Proxy 字段即为 nil**，这与 http.DefaultTransport
+-		// 默认读环境变量不同 —— 于是「容器里配好代理、curl 能通、网关却仍走直连」
+-		// 成了一种没有任何日志的静默失败（issue #136，群晖 + 代理出网的部署）。
+-		// ProxyFromEnvironment 同时负责 NO_PROXY：内网/回环地址按环境变量绕过。
+-		Proxy:                 http.ProxyFromEnvironment,
++		DialContext:           dialer.DialContext,
+ 		TLSHandshakeTimeout:   tlsHandshakeTimeout,
+ 		MaxIdleConns:          maxIdleConns,
+ 		MaxIdleConnsPerHost:   maxIdleConnsPerHost,
+ 		IdleConnTimeout:       idleConnTimeout,
+-		ResponseHeaderTimeout: responseHeaderTimeout,
++		ResponseHeaderTimeout: timeout,
++	}
++	if useEnvProxy {
++		tr.Proxy = http.ProxyFromEnvironment
++	}
++	if tlsMimicEnabled.Load() {
++		if useEnvProxy {
++			// For HTTPS requests, return nil from tr.Proxy so net/http.Transport
++			// always enters DialTLSContext instead of bypassing it via stdlib
++			// crypto/tls CONNECT; DialTLSContext honors ProxyFromEnvironment itself.
++			tr.Proxy = func(req *http.Request) (*url.URL, error) {
++				if req != nil && req.URL != nil && strings.EqualFold(req.URL.Scheme, "https") {
++					return nil, nil
++				}
++				return http.ProxyFromEnvironment(req)
++			}
++			tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
++				return dialUTLSWithProxyFunc(ctx, addr, http.ProxyFromEnvironment, nil)
++			}
++		} else {
++			tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
++				return dialUTLS(ctx, addr)
++			}
++		}
+ 	}
  	if http2Enabled.Load() {
  		// 标准库在 ForceAttemptHTTP2=true 且 TLSNextProto 为 nil 时按 ALPN 协商 h2。
- 		// 注意不能同时留空映射：空映射会覆盖 ALPN 结果，h2 永远协商不出来。
-@@ -251,9 +334,15 @@ func TransportFor(name string) (*http.Transport, error) {
- 		// socks5:// = 本机解析 DNS 后把 IP 交给代理（issue #503）。标准库的
- 		// ProxyURL(socks5) 一律远端解析，所以这里不能用 Proxy，改用自己的
- 		// DialContext 完成 SOCKS5 握手；TLS 的 SNI/证书校验仍由
+@@ -128,11 +269,9 @@ func newTransport() *http.Transport {
+ const DirectRouteName = "__direct__"
+ 
+ var directTransport = sync.OnceValue(func() *http.Transport {
+-	tr := newTransport()
+-	// newTransport 默认跟随 HTTP(S)_PROXY；直连必须显式清空。空闲连接池与
++	// newTransport 默认跟随 HTTP(S)_PROXY；直连必须显式关闭环境代理。空闲连接池与
+ 	// 其它线路分开（每个 Transport 自带池），不会把代理连接复用给直连。
+-	tr.Proxy = nil
+-	return tr
++	return newTransportWithEnvProxy(false)
+ })
+ 
+ // ── 账号级出口线路（issue #210）──────────────────────────────────────────
+@@ -243,24 +382,51 @@ func TransportFor(name string) (*http.Transport, error) {
+ 	if err != nil {
+ 		return nil, fmt.Errorf("出口线路 %q 的地址无效：%w", name, err)
+ 	}
+-	tr := newTransport()
+-	if strings.EqualFold(u.Scheme, "socks5") {
++	tr := newTransportWithEnvProxy(false)
++	switch strings.ToLower(u.Scheme) {
++	case "socks5":
+ 		if _, err := socks5HostPort(u); err != nil {
+ 			return nil, fmt.Errorf("出口线路 %q 的地址无效：%w", name, err)
+ 		}
+-		// socks5:// = 本机解析 DNS 后把 IP 交给代理（issue #503）。标准库的
+-		// ProxyURL(socks5) 一律远端解析，所以这里不能用 Proxy，改用自己的
+-		// DialContext 完成 SOCKS5 握手；TLS 的 SNI/证书校验仍由
 -		// http.Transport 用原始域名完成。
-+		// http.Transport 或包装后的 uTLS DialTLSContext 用原始域名完成。
++		// socks5:// = 本机解析 DNS 后把 IP 交给代理（issue #503）。
 +		socksDial := newLocalSocks5Dialer(u)
  		tr.Proxy = nil
 -		tr.DialContext = newLocalSocks5Dialer(u)
+-	} else {
+-		// socks5h:// 与 http/https 继续交给标准库处理（socks5h 在标准库里
+-		// 只认 socks5 这个 scheme 名，这里只改副本，不影响缓存/展示）。
+-		if strings.EqualFold(u.Scheme, "socks5h") {
 +		tr.DialContext = socksDial
 +		if tr.DialTLSContext != nil {
 +			tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 +				return dialUTLSWithDialer(ctx, addr, socksDial, nil)
 +			}
 +		}
- 	} else {
- 		// socks5h:// 与 http/https 继续交给标准库处理（socks5h 在标准库里
- 		// 只认 socks5 这个 scheme 名，这里只改副本，不影响缓存/展示）。
++	case "socks5h":
++		if _, err := socks5HostPort(u); err != nil {
++			return nil, fmt.Errorf("出口线路 %q 的地址无效：%w", name, err)
++		}
++		if tr.DialTLSContext != nil {
++			// tls_mimic=true: use remote-DNS SOCKS5 dialer + uTLS so DialTLSContext is not bypassed.
++			remoteSocksDial := newRemoteSocks5Dialer(u)
++			tr.Proxy = nil
++			tr.DialContext = remoteSocksDial
++			tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
++				return dialUTLSWithDialer(ctx, addr, remoteSocksDial, nil)
++			}
++		} else {
+ 			u2 := *u
+ 			u2.Scheme = "socks5"
+ 			tr.Proxy = http.ProxyURL(&u2)
++		}
++	default:
++		// http:// or https:// proxy.
++		if tr.DialTLSContext != nil {
++			connectDial := newHTTPConnectDialer(u)
++			tr.Proxy = func(req *http.Request) (*url.URL, error) {
++				if req != nil && req.URL != nil && strings.EqualFold(req.URL.Scheme, "https") {
++					return nil, nil
++				}
++				return u, nil
++			}
++			tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
++				return dialUTLSWithDialer(ctx, addr, connectDial, nil)
++			}
+ 		} else {
+ 			tr.Proxy = http.ProxyURL(u)
+ 		}
+diff --git a/internal/upstream/transport_test.go b/internal/upstream/transport_test.go
+index 071c4eb..339df84 100644
+--- a/internal/upstream/transport_test.go
++++ b/internal/upstream/transport_test.go
+@@ -294,3 +294,20 @@ func (s *idleConnTracker) idleConns() int {
+ 	defer s.mu.Unlock()
+ 	return len(s.idle)
+ }
++
++func TestNamedRouteHeaderTimeout(t *testing.T) {
++	old := time.Duration(configuredHeaderTimeout.Load())
++	defer ConfigureHeaderTimeout(old)
++	ConfigureHeaderTimeout(37 * time.Second)
++	ConfigureProxies(map[string]string{"timeout-test": "http://127.0.0.1:8080"})
++	defer ConfigureProxies(nil)
++	for _, name := range []string{"", "timeout-test"} {
++		tr, err := TransportFor(name)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if tr.ResponseHeaderTimeout != 37*time.Second {
++			t.Errorf("%s: timeout=%s", name, tr.ResponseHeaderTimeout)
++		}
++	}
++}

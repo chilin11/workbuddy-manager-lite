@@ -17,7 +17,7 @@ from fastapi.responses import StreamingResponse
 from .. import config, db, security, upstreamsvc
 from ..iputil import client_ip
 from ..services import (
-    accountcache, accountorder, credits as creditsvc, dailyplan, grouppool,
+    accountcache, accountorder, credits as creditsvc, dailyplan, globalinit, grouppool,
     modelcatalog, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
 )
 from ..services.realm import realm_of, supports_compensation
@@ -232,8 +232,32 @@ async def upload_accounts(
                     tencent._atomic_write_json(path, saved)
                     if not existed:
                         db.record_account_added(account['uid'], auth_dir)
+                    # 国际版账号导入后自动完成地区注册激活 + 领取 trial（非阻断：失败不回滚导入）。
+                    init_summary: dict | None = None
+                    if config.GLOBAL_AUTO_INIT and realm_of(saved.get('auth') or {}) == 'global':
+                        try:
+                            init_auth = globalinit.auth_dict_from_raw(
+                                saved, auth_dir, is_default_group=bool(group.get('is_default')))
+                            init_summary = await tencent.init_global_account(
+                                init_auth, auto_detect=True)
+                            if init_summary.get('ok'):
+                                creditsvc.invalidate(account['uid'])
+                        except Exception:  # noqa: BLE001
+                            logger.warning('导入国际版账号自动初始化异常 uid=%s',
+                                           account['uid'][:8], exc_info=True)
+                            init_summary = {
+                                'ok': False,
+                                'registered': False,
+                                'trial_claimed': False,
+                                'region': '',
+                                'region_source': '',
+                                'activated': False,
+                                'message': '自动初始化失败',
+                            }
                     reload.request_reload_or_restart(account['uid'], upstream=_reload_target(group))
-                    item = {'file': filename, 'uid': account['uid'], 'updated': existed}
+                    item: dict = {'file': filename, 'uid': account['uid'], 'updated': existed}
+                    if init_summary is not None:
+                        item['init'] = init_summary
                     uploaded.append(item)
                     (overwritten if existed else added).append(item)
                 except tencent.AccountExistsError as exc:
@@ -1115,20 +1139,17 @@ async def auth_poll(
         'proxy': result.get('proxy', ''),
     }
 
-    # 国际版：先做地区注册（未注册会导致后续聊天报 14017）
+    # 国际版：地区检测/提交 → overseas/user/register 激活 → 领取一次性 trial。
+    # 此前提交地区后漏掉了二次 overseas/user/register 激活，且未选地区时不尝试自动检测，
+    # 导致新号仍报 14017；这里统一走 init_global_account，失败不阻断落盘。
     region_msg = ''
     if realm_of_result == 'global':
-        if region:
-            ok_r, region_msg = await tencent.submit_region(auth_probe, region)
-        else:
-            done, why = await tencent.registration_status(auth_probe)
-            if not done:
-                region_msg = '尚未完成地区注册，请在弹窗中选择地区后重试（否则聊天会报 14017）'
-        # 注册完成后再领一次性 trial（失败不阻断，已领过按幂等）
-        if region_msg == '' or region_msg.startswith('地区已提交'):
-            ok_t, trial_msg = await tencent.claim_trial(auth_probe)
-            if ok_t:
-                region_msg = f'{region_msg}；{trial_msg}'.strip('；')
+        init_res = await tencent.init_global_account(
+            auth_probe,
+            region=region,
+            auto_detect=config.GLOBAL_AUTO_INIT,
+        )
+        region_msg = str(init_res.get('message') or '')
 
     # 自动签到（幂等，不阻断落盘）。CN 与 global 都支持，按账号 realm 选端点与请求头
     code, message = await tencent.checkin(auth_probe, realm_of_result)
@@ -1510,6 +1531,10 @@ def _auth_dict(raw: dict, directory: Path | None = None) -> dict:
     """
     acct = raw.get('account') or {}
     auth = raw.get('auth') or {}
+    try:
+        expires_at = int(auth.get('expiresAt') or 0)
+    except (TypeError, ValueError):
+        expires_at = 0
     return {
         '_risk_auth_dir': str(directory or config.AUTH_DIR),
         'access_token': auth.get('accessToken', ''),
@@ -1521,6 +1546,9 @@ def _auth_dict(raw: dict, directory: Path | None = None) -> dict:
         'device_token': str(raw.get('device_token') or ''),
         'proxy': str(raw.get('proxy') or ''),
         'proxy_session': str(raw.get('proxy_session') or ''),
+        # 本地过期时刻：积分查询据此区分「令牌过期后的预期 401」与「被上游作废」
+        # （issue #546）。与列表的 is_expired 同口径。
+        'expires_at': expires_at,
     }
 
 
@@ -1548,11 +1576,14 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
     # 单号签到同样不向已禁用/失效账号发请求：它们需要的是重新登录或解除限制，
     # 不是拿旧 Token 反复换一个 401。找不到状态元数据时保守放行，沿用旧行为。
     try:
-        meta = next((a for a in wb2api.list_auth_accounts(base_dir)
-                     if a.get('file') == filename), {})
+        metas = await _checkin_account_metas(group, base_dir)
+        base_name = (filename[:-len(wb2api.DISABLED_SUFFIX)]
+                     if filename.endswith(wb2api.DISABLED_SUFFIX) else filename)
+        names = {filename, base_name, base_name + wb2api.DISABLED_SUFFIX}
+        meta = next((a for a in metas if a.get('file') in names), {})
     except Exception:  # noqa: BLE001
         meta = {}
-    blocked = _checkin_block_reason(meta)
+    blocked = _checkin_block_reason(meta or {'file': filename})
     if blocked:
         return {'code': -2, 'message': blocked, 'skipped': True, 'inactive': True}
 
@@ -1850,6 +1881,8 @@ def _checkin_block_reason(acc: dict) -> str:
     skipped 处理、不写入签到失败日志，更不能再拿失效 Token 去打上游。
     处于 cooling 但登录态仍有效的账号不拦截：签到本身可能帮助积分恢复。
     """
+    if acc.get('disabled_by_panel') or str(acc.get('file') or '').endswith('.json.disabled'):
+        return '账号已在本面板临时禁用，已跳过签到'
     if acc.get('manual_disabled'):
         return '账号已被手动停用，已跳过签到'
     if acc.get('disabled'):
@@ -1859,6 +1892,28 @@ def _checkin_block_reason(acc: dict) -> str:
     if acc.get('is_expired'):
         return '账号登录令牌已过期，已跳过签到'
     return ''
+
+
+async def _checkin_account_metas(group: dict, base_dir: Path) -> list[dict]:
+    """读账号列表并合并上游运行时状态（disabled/manual_disabled/needs_relogin）。
+
+    list_auth_accounts 只读文件，不含 /status 的运行时字段；不合并的话
+    _checkin_block_reason 在生产里看不到上游禁用/手动停用状态，会拿作废
+    Token 继续打签到接口。状态查询失败不影响本地字段判断。
+    """
+    accounts = wb2api.list_auth_accounts(base_dir)
+    try:
+        if upstreamsvc.uses_local_group_pool(group):
+            status = grouppool.group_pool_status(group)
+        else:
+            status = await wb2api.get_status(
+                base_url=group['base_url'],
+                api_key=upstreamsvc.forward_api_key(group),
+            )
+        wb2api.merge_pool_status(accounts, status)
+    except Exception:  # noqa: BLE001
+        pass
+    return accounts
 
 
 @router.post('/accounts/checkin-all')
@@ -1875,8 +1930,9 @@ async def checkin_all(upstream_id: int | None = Query(None),
     多号在 1~2 秒内集中签到，是显著的多账号行为聚类。前端批量请求已同步延长
     超时，不再用「并发换 60 秒内返回」。
     """
-    base_dir = _require_dir(_group(upstream_id))
-    accounts = wb2api.list_auth_accounts(base_dir)
+    group = _group(upstream_id)
+    base_dir = _require_dir(group)
+    accounts = await _checkin_account_metas(group, base_dir)
     done_today = db.checkin_done_since(_today_start())
     sem = _checkin_semaphore()
 
@@ -2409,7 +2465,8 @@ def upstream_logs(limit: int = 200, user: dict = Depends(security.current_user))
 @router.post('/accounts/{filename}/test')
 async def account_test(filename: str, upstream_id: int | None = Query(None),
                        user: dict = Depends(security.require_admin)) -> dict:
-    base_dir = _require_dir(_group(upstream_id))
+    group = _group(upstream_id)
+    base_dir = _require_dir(group)
     raw = _load(filename, base_dir)
     acct = raw.get('account') or {}
     auth = raw.get('auth') or {}
@@ -2425,6 +2482,14 @@ async def account_test(filename: str, upstream_id: int | None = Query(None),
         'device_token': str(raw.get('device_token') or ''),
         'proxy': str(raw.get('proxy') or ''),
     })
+    if ok:
+        # 测活成功 = 这个令牌能正常打到上游，「登录态被作废」不成立：清掉
+        # 需重登标记，重登队列里点「ping 测试」后账号能立即离开队列（#546）。
+        try:
+            creditsvc.clear_session_dead(str(acct.get('uid') or ''))
+        except Exception:  # noqa: BLE001
+            pass
+        _invalidate_account_cache(group)
     return {'ok': ok, 'message': message}
 
 
@@ -2611,6 +2676,12 @@ async def _refresh_one_token(filename: str, base_dir: Path) -> dict:
     if not ok:
         return {'ok': False, 'message': message, 'nickname': nickname,
                 'uid': uid, 'expires_at': None}
+    # 刷新成功证明 refreshToken 仍有效、会话已恢复：清掉「登录态失效（需重登）」
+    # 标记（issue #546），否则账号已经能用、列表却还挂着旧徽章。
+    try:
+        creditsvc.clear_session_dead(uid)
+    except Exception:  # noqa: BLE001
+        pass
     return {'ok': True, 'message': message, 'nickname': nickname,
             'uid': uid, 'expires_at': fields.get('expires_at')}
 
@@ -3006,6 +3077,106 @@ async def run_daily_task_now(body: dict = Body(...),
     # 任务可能覆盖多个分组（签到 / 领取 / 点亮），整体清缓存最稳（issue #444）。
     accountcache.clear()
     return {'ok': ok, 'message': message, 'task': task, 'plan': plan}
+
+
+def _parse_bool_opt(body: dict | None, key: str, default: bool) -> bool:
+    if not isinstance(body, dict) or key not in body or body[key] is None:
+        return default
+    raw = body[key]
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _validate_optional_region(body: dict | None) -> str | None:
+    if not isinstance(body, dict):
+        return None
+    raw = str(body.get('region') or '').strip().upper()
+    if not raw:
+        return None
+    valid = {c for c, _ in tencent.INTERNATIONAL_REGIONS}
+    if raw not in valid:
+        raise HTTPException(
+            status_code=400,
+            detail=f'不支持的地区代码 {raw!r}（可选：{"、".join(sorted(valid))}）',
+        )
+    return raw
+
+
+@router.post('/accounts/auto-init')
+async def accounts_auto_init(
+    upstream_id: int | None = Query(None),
+    body: dict | None = Body(None),
+    user: dict = Depends(security.require_admin),
+) -> dict:
+    """批量初始化国际版账号（地区检测/提交 → 注册激活 → 领取 trial → 合并清 14017 冷却）。
+
+    可选 body：`{"region": "SG", "only_14017": false, "auto_detect": true, "clear_cooling": true}`。
+    不传 `region` 且 `auto_detect=true` 时按每个账号实测归属地区自动初始化（仅放行白名单）。
+    """
+    group = _group(upstream_id)
+    base_dir = _require_dir(group)
+    region = _validate_optional_region(body)
+    only_14017 = _parse_bool_opt(body, 'only_14017', False)
+    if only_14017 and not group.get('is_default'):
+        raise HTTPException(
+            status_code=409,
+            detail='该分组暂不支持按 14017 冷却筛选（缺少该实例的 state.json 路径）',
+        )
+    auto_detect = _parse_bool_opt(body, 'auto_detect', True)
+    clear_cooling = _parse_bool_opt(body, 'clear_cooling', True)
+    result = await globalinit.init_accounts(
+        base_dir,
+        region=region,
+        auto_detect=auto_detect,
+        only_14017=only_14017,
+        is_default_group=bool(group.get('is_default')),
+        clear_14017_cooling=clear_cooling,
+    )
+    security.audit(
+        user, 'accounts.auto_init', group['name'],
+        f"total={result['total']} ok={result['succeeded']} "
+        f"activated={result['activated']} cooling_cleared={result['cooling_cleared']}",
+    )
+    if result['succeeded'] > 0 or result['cooling_cleared'] > 0:
+        _invalidate_account_cache(group)
+    return result
+
+
+@router.post('/accounts/{filename}/init')
+async def account_init(
+    filename: str,
+    upstream_id: int | None = Query(None),
+    body: dict | None = Body(None),
+    user: dict = Depends(security.require_admin),
+) -> dict:
+    """初始化单个国际版账号（地区检测/提交 → 注册激活 → 领取 trial → 清理 14017 冷却）。
+
+    可选 body：`{"region": "SG", "auto_detect": true, "clear_cooling": true}`。
+    """
+    group = _group(upstream_id)
+    base_dir = _require_dir(group)
+    raw = _load(filename, base_dir)
+    region = _validate_optional_region(body)
+    auto_detect = _parse_bool_opt(body, 'auto_detect', True)
+    clear_cooling = _parse_bool_opt(body, 'clear_cooling', True)
+    auth = globalinit.auth_dict_from_raw(
+        raw, base_dir, is_default_group=bool(group.get('is_default')))
+    result = await globalinit.init_account(
+        auth,
+        region=region,
+        auto_detect=auto_detect,
+        clear_14017_cooling=clear_cooling,
+        is_default_group=bool(group.get('is_default')),
+    )
+    security.audit(
+        user, 'accounts.init', filename,
+        f"ok={result['ok']} region={result.get('region') or '-'} "
+        f"activated={result.get('activated')} cooling_cleared={result.get('cooling_cleared')}",
+    )
+    if result.get('ok') and (result.get('activated') or result.get('cooling_cleared')):
+        _invalidate_account_cache(group)
+    return {'file': filename, **result}
 
 
 @router.post('/accounts/{filename}/clear-cooling')

@@ -19,6 +19,8 @@ class ForceSetCoolingTest(unittest.TestCase):
         root = pathlib.Path(self._tmp.name)
         self._old_config = config.UPSTREAM_CONFIG
         self._old_dir = config.UPSTREAM_DIR
+        self.addCleanup(setattr, config, 'ROOT', config.ROOT)
+        config.ROOT = root
         config.UPSTREAM_DIR = root
         config.UPSTREAM_CONFIG = root / 'config.json'
         config.UPSTREAM_CONFIG.write_text(
@@ -153,6 +155,8 @@ class ForceCoolingEndpointTest(unittest.TestCase):
         config.AUTH_DIR.mkdir()
         config.DB_PATH = root / 'manager.db'
         config.USERS_FILE = root / 'users.json'
+        self.addCleanup(setattr, config, 'ROOT', config.ROOT)
+        config.ROOT = root
         config.UPSTREAM_DIR = root
         config.UPSTREAM_CONFIG = root / 'config.json'
         config.UPSTREAM_CONFIG.write_text(json.dumps({'state_file': './data/state.json'}), encoding='utf-8')

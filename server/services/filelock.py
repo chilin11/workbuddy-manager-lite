@@ -79,10 +79,7 @@ async def async_file_lock(path: Path):
     try:
         yield
     finally:
-        def _release() -> None:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
-
-        await asyncio.to_thread(_release)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)

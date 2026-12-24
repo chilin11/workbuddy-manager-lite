@@ -292,6 +292,15 @@ def _session_dead_cached() -> set[str]:
     return _SESSION_DEAD_CACHE['set']  # type: ignore[return-value]
 
 
+def invalidate_session_dead_cache() -> None:
+    """让「登录态失效」短缓存立刻失效。
+
+    置位 / 清除标记后调用：否则列表页在 30 秒内仍会拿旧集合，用户刚重登或
+    刷新 Token 成功却还看到「需重登」（issue #546）。
+    """
+    _SESSION_DEAD_CACHE.update({'at': 0.0, 'set': set()})
+
+
 def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
     """读取 auths/ 目录下的本地账号（与 /status 的运行时状态互补）。
 
@@ -851,8 +860,8 @@ def upstream_state_file() -> Path:
     """读取上游 config.json 并解析 state_file 的真实路径。
 
     上游允许 `state_file` 使用相对路径，且相对的是上游进程的工作目录。
-    管理端与上游共享同一个上游仓库目录，因此这里按 `WB_UPSTREAM_DIR`
-    解析；配置缺失或非法时拒绝操作，避免猜错路径后改到别的文件。
+    Lite 原生脚本从仓库根目录启动，其余部署按 `WB_UPSTREAM_DIR` 解析；
+    配置缺失或非法时拒绝操作，避免猜错路径后改到别的文件。
     """
     try:
         cfg = json.loads(config.UPSTREAM_CONFIG.read_text(encoding='utf-8'))
@@ -865,7 +874,8 @@ def upstream_state_file() -> Path:
     raw = str(cfg.get('state_file') or 'data/state.json').strip()
     path = Path(raw).expanduser()
     if not path.is_absolute():
-        path = config.UPSTREAM_DIR / path
+        base = config.ROOT if config.WB_LITE_MODE and config.WB2API_MODE == 'native' else config.UPSTREAM_DIR
+        path = base / path
     return path.resolve()
 
 
@@ -1083,7 +1093,7 @@ async def _set_upstream_running(running: bool) -> tuple[bool, str]:
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
-                cwd=str(script.parent),
+                cwd=str(config.ROOT),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -1400,6 +1410,83 @@ async def clear_expired_manual_cooling() -> int:
     return cleared
 
 
+_COOLING_14017_RE = re.compile(r'\b14017\b')
+
+
+def cooling_14017_uids(
+    now: datetime.datetime | None = None,
+) -> list[str]:
+    """列出当前因 14017（国际版试用未激活）处于冷却的 uid。
+
+    只看「未过期冷却 + reason 含 14017 + 未被系统禁用/手动停用」的条目：
+      · 跳过 `disabled`（封禁 / 会话失效需走重登或 revive，不能混为一谈）；
+      · 跳过 `manual_disabled`（尊重运维主动停用或手动冷却意图）；
+      · 跳过 `until` 已过期的历史残留，避免对已恢复账号反复启停上游。
+    读不到或解析失败时返回空列表。
+    """
+    try:
+        path = upstream_state_file()
+        state = json.loads(path.read_text(encoding='utf-8'))
+    except Exception:  # noqa: BLE001
+        return []
+    accounts = state.get('accounts') if isinstance(state, dict) else None
+    if not isinstance(accounts, dict):
+        return []
+    current = now or datetime.datetime.now(datetime.timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=datetime.timezone.utc)
+    matched: list[str] = []
+    for uid, account in accounts.items():
+        if not isinstance(account, dict):
+            continue
+        if account.get('disabled') or account.get('manual_disabled'):
+            continue
+        until = _cooling_until(account.get('until'))
+        if until is None or until <= current:
+            continue
+        reason = str(account.get('reason') or '')
+        if _COOLING_14017_RE.search(reason):
+            matched.append(str(uid))
+    return sorted(matched)
+
+
+async def clear_14017_cooling(uids: list[str] | None = None) -> int:
+    """批量清除已完成初始化的 14017 账号冷却（单次停启上游），返回实际清除数。
+
+    与 `clear_expired_manual_cooling` 同口径：只在确实存在待清理的目标 uid 时才
+    停一次上游，批量修改 state.json 后立即启动，避免逐号重启打断在途流量。
+    """
+    active = set(cooling_14017_uids())
+    if not active:
+        return 0
+    if uids is None:
+        targets = sorted(active)
+    else:
+        wanted = {str(u or '').strip() for u in uids if str(u or '').strip()}
+        targets = sorted(wanted & active)
+    if not targets:
+        return 0
+    stopped, stop_message = await _set_upstream_running(False)
+    if not stopped:
+        logger.warning('14017 冷却清理：停止上游失败（%s），下轮重试', stop_message)
+        return 0
+    cleared = 0
+    try:
+        for uid in targets:
+            try:
+                clear_account_cooling_state(uid)
+                cleared += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.warning('14017 冷却清理失败 uid=%s: %s', uid, exc)
+    finally:
+        started, start_message = await _set_upstream_running(True)
+        if not started:
+            logger.warning('14017 冷却清理后启动上游失败：%s', start_message)
+    if cleared:
+        logger.info('已批量清除 %d 个国际版 14017 冷却账号', cleared)
+    return cleared
+
+
 def admin_enabled_in_config() -> tuple[bool | None, str]:
     """本面板读到的上游配置里 `admin.enabled` 是否为真。返回 `(值, 说明)`。
 
@@ -1594,7 +1681,7 @@ async def restart_container(container: str | None = None) -> tuple[bool, str]:
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
-                    cwd=str(script.parent),
+                    cwd=str(config.ROOT),
                     # 后台服务可能继承 PIPE，导致 communicate() 永远等不到 EOF。
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,

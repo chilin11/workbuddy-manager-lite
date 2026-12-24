@@ -12,6 +12,7 @@ from starlette.staticfiles import NotModifiedResponse
 from starlette.exceptions import HTTPException as _StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 
+import hashlib
 import json
 import logging
 
@@ -28,7 +29,7 @@ from .routers import (
 )
 from .services import (
     accountlog, accountrisk, autoupdate, cooling, dailyplan, dbmaintenance, gatewaycors,
-    modelrecovery, pgsync, renew, speedhealth, tasklog, taskrun, watchdog,
+    globalinit, modelrecovery, pgsync, renew, speedhealth, tasklog, taskrun, watchdog,
 )
 
 # 最早时刻把标准输出/错误钉成 UTF-8：Windows 中文区域默认按 cp936 编码，日志里
@@ -101,6 +102,8 @@ def _start_services() -> None:
     # 强制冷却到期清理：manual_disabled 不会随 until 自动消失，不清理会让
     # 定时冷却变成永久停用（见 services/cooling.py）。
     cooling.start_scheduler()
+    # 国际版 14017 未激活冷却自愈巡检：无 14017 条目时零出站开销（见 services/globalinit.py）。
+    globalinit.start_scheduler()
     modelrecovery.start_scheduler()
     speedhealth.start_scheduler()
     # 每日任务计划（签到 / 领奖 / 做任务）：管理端自己的调度器，把「一键」动作
@@ -130,6 +133,7 @@ async def _stop_services() -> None:
     taskrun.stop_scheduler()
     renew.stop_scheduler()
     cooling.stop_scheduler()
+    globalinit.stop_scheduler()
     modelrecovery.stop_scheduler()
     speedhealth.stop_scheduler()
     dailyplan.stop_scheduler()
@@ -797,10 +801,36 @@ async def _json_http_error(request: Request, exc: _StarletteHTTPException) -> JS
 if config.STATIC_DIR.is_dir():
     html_files = StaticFiles(directory=str(config.STATIC_DIR))
 
+    def _html_etag(path: Path) -> str:
+        """HTML 页面的 ETag 必须由内容决定，不能沿用 Starlette 的 mtime + size。
+
+        FileResponse 默认按 md5("<st_mtime>-<st_size>") 生成 ETag。但发布包里的文件
+        mtime 会被归一化（常见为 1970-01-01），而每次升级 HTML 只是换了等长的 chunk
+        哈希、字节数也不变 —— 于是新旧版本的 ETag 完全相同。浏览器升级后带着旧 ETag
+        来校验，服务端照样回 304，浏览器继续使用旧 HTML；旧 HTML 引用的 chunk 已被新
+        版本删掉，前端随即报 chunk 加载失败 / client-side exception（白屏）。
+        改用内容哈希后，只要页面内容变了 ETag 一定跟着变。
+        """
+        return f'"{hashlib.md5(path.read_bytes(), usedforsecurity=False).hexdigest()}"'
+
     def _html_response(path: Path, request: Request):
         # FileResponse emits validators but does not evaluate conditional requests.
         # Reuse StaticFiles so unchanged HTML returns 304 without a response body.
-        response = html_files.file_response(path, path.stat(), request.scope)
+        stat = path.stat()
+        etag = _html_etag(path)
+        # 先按无条件请求拿到完整的 200 响应，再把校验器换成内容 ETag、去掉不可信的
+        # Last-Modified（发布包里是 1970），最后按新校验器重新判断 304。
+        unconditional = dict(request.scope)
+        unconditional['headers'] = [
+            (key, value) for key, value in request.scope.get('headers', ())
+            if key.lower() not in (b'if-none-match', b'if-modified-since')
+        ]
+        response = html_files.file_response(path, stat, unconditional)
+        response.headers['etag'] = etag
+        if 'last-modified' in response.headers:
+            del response.headers['last-modified']
+        if response.status_code == 200 and html_files.is_not_modified(response.headers, request.headers):
+            return NotModifiedResponse(response.headers)
         # Starlette 1.3 handles weak/list ETags but not the wildcard form. `*`
         # means "the representation exists"; a matching HTML file is therefore
         # not modified for conditional GET purposes.
