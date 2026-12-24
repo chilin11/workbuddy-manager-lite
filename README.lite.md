@@ -18,7 +18,16 @@ python3 -m venv .venv
 WB_LITE_MODE=true WB2API_MODE=native scripts/start_lite.sh
 ```
 
-管理端默认监听 `0.0.0.0:7864`，可在 `.env.lite` 改回 `127.0.0.1`；Go 内部网关始终严格监听 `127.0.0.1:7863`，不会暴露到局域网。使用 `scripts/stop_lite.sh` 停止。launchd 只提供模板，**不会自动安装**。
+管理端默认监听 `0.0.0.0:7864`，可在 `.env.lite` 改回 `127.0.0.1`；Go 内部网关始终严格监听 `127.0.0.1:7863`，不会暴露到局域网。使用 `scripts/stop_lite.sh` 停止。
+
+## macOS 顶部状态栏伴侣
+
+提供独立只读观测 + 托管动作菜单栏应用 `scripts/wb_lite_menubar.py`（基于 `rumps`），不直接持有或刷新 `refreshToken`，所有签到与余额刷新均经由本服务和跨进程 `flock` 锁执行：
+- 顶部显示在线状态、健康账号数与今日签到状态（如 `WB ✅ 4/4`）；
+- 下拉逐行展示各账号邮箱/备注、实时积分、今日签到与增量（`+25` 等）及二级详情；
+- 一键刷新余额、立即签到、打开管理面板、复制局域网 OpenAI/Anthropic 接入地址、重启服务与查看日志。
+
+> macOS 提示：如使用 `launchd` 开机自启，请将运行副本放在 `~/Applications/workbuddy-manager-lite`（避开 `~/Documents` 的 macOS TCC 权限限制）。
 
 局域网使用前请立即修改首次启动生成的管理员密码，并在「API 密钥」中创建有明确权限/限额的 API Key；不要把管理端口暴露到互联网。反代请求必须携带 API Key，管理 API 必须登录。
 

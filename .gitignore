@@ -148,3 +148,4 @@ dev/.shots-weight-task
 /bin/wb2api
 /.env.lite
 /data/
+/.menubar-venv/
